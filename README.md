@@ -2,7 +2,7 @@
 
 在 GG（GameGuardian）或 RLGG 中按**类名 / 字段名**读取、搜索、定位、修改 IL2CPP 字段。由独立的 **root helper 进程**直接读取目标进程的 `/proc/<pid>/mem`，不需要注入游戏、不修改游戏 SO、不向游戏目录写文件。
 
-> 发布页 / 最终 APK 与脚本下载：[Releases](https://github.com/ABCmouren/gg-rlgg-il2cpp-remote-engine/releases/latest)
+> 最终 APK 与脚本：[release/v1.1.0](release/v1.1.0/) · 版本说明：[v1.1.0 Release](https://github.com/ABCmouren/gg-rlgg-il2cpp-remote-engine/releases/tag/v1.1.0)
 
 ## 特性
 
@@ -44,7 +44,7 @@ skills/gg-rlgg-il2cpp-remote-engine/SKILL.md  给后续 Agent 使用的完整 Sk
 
 ## 发布文件
 
-当前 `v1.1.0` Release 提供：
+当前 `v1.1.0` 的最终文件在 [release/v1.1.0](release/v1.1.0/)（Release 页提供版本说明）：
 
 - `GG_Bridge_v86_net.apk`
 - `RLGG_Bridge_v57_net.apk`
