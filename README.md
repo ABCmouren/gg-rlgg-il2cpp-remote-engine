@@ -29,7 +29,10 @@ lua/GG_IL2CPP_RemoteEngine_Test.lua   GG/RLGG 通用自测/使用脚本
 tools/build_native.py 用 Android NDK 编译两个 ABI 的 helper 和内嵌 header
 tools/package_apk.py  替换/添加 libggx.so、zipalign、apksigner
 docs/BUILD.md         从 base APK 构建发布包的完整步骤（含 DEX 改动）
+skills/gg-rlgg-il2cpp-remote-engine/SKILL.md  给后续 Agent 使用的完整 Skill（命令、返回格式、维护函数、排错）
 ```
+
+后续 Agent 直接加载 Skill：`skills/gg-rlgg-il2cpp-remote-engine/SKILL.md`。
 
 ## 发布文件
 
@@ -188,7 +191,7 @@ PONG pid=1980 resolved=1 ver=3 idx=20435 build_ms=186.94 maps_ms=43.97 scan_ms=1
 | float / double | 十进制浮点 | 4 / 8 |
 | string / ptr / class / array / genericinst / object / szarray 等引用类型 | `0x...` 指针值（不自动解引用字符串/对象） | 8 |
 
-`inline valuetype`（kind=17）不支持，返回 `ERR unsupported-type kind=17`；未映射/越界返回 `ERR read-range`；字段不存在返回 `ERR:field-not-found`。
+`inline valuetype`（kind=17）不支持，返回 `ERR unsupported-type kind=17`；未映射/越界返回 `ERR read-range`；字段不存在返回 `ERR field-not-found`。
 
 ### 9. `SETFIELD <pid> <obj> <klass> <field-name> <value>`
 
@@ -241,7 +244,7 @@ local old = rpc(string.format("GETFIELD %d %s %s lastPing", pid, inst, klass), 1
 
 ### 11. 错误值汇总
 
-`ERR:pid-not-found <arg>`、`ERR:bad-pid`、`ERR:open-mem errno=N`、`ERR:maps-or-index errno=N`、`ERR:field-not-found`、`ERR unsupported-type kind=N`、`ERR read-range`、`ERR write-range`、`ERR read`、`ERR write`、`ERR maps`、`ERR max`、`ERR cmd`。
+`ERR:pid-not-found <arg>`、`ERR:bad-pid`、`ERR:open-mem errno=N`、`ERR:maps-or-index errno=N`、`ERR field-not-found`、`ERR unsupported-type kind=N`、`ERR read-range`、`ERR write-range`、`ERR read`、`ERR write`、`ERR maps`、`ERR max`、`ERR cmd`。
 
 ## 性能记录（MuMu Android 15 / x86_64 Houdini，pid=1980）
 
