@@ -21,6 +21,8 @@ python tools/build_native.py --ndk "$ANDROID_NDK_HOME"
 - `dist/lib/arm64-v8a/libggx.so`
 - `dist/lib/armeabi-v7a/libggx.so`
 
+`build_native.py` 只构建 `arm64-v8a` 与 `armeabi-v7a` 两个 ARM ABI；不构建也不打包 x86 / x86_64 SO。
+
 `src/ggx_launch.c` 的 JNI_OnLoad 读取 `/proc/self/cmdline` 判断 role（gg/rlgg），从 `/proc/self/maps` 中已加载的 `libggx.so` 路径定位包私有 cache，把内嵌 helper 写到 `/data/user/0/<pkg>/cache/.ggx_server`，然后用 `su -c exec '<that helper>' <role> '<cacheDir>' '<helperPath>'` 启动。**不会向 `/data/local/tmp` 复制任何文件。**
 
 ## 3. 给 base APK 加 loadLibrary("ggx")
@@ -52,7 +54,7 @@ apktool b base_dec -o base-patched.apk
 python tools/package_apk.py \
   --base base-patched.apk \
   --libs dist/lib \
-  --out dist/GG_Bridge_v84_clean.apk \
+  --out dist/GG_Bridge_v86_net.apk \
   --keystore your.keystore --ks-alias youralias \
   --ks-pass pass:YOUR_PASSWORD --key-pass pass:YOUR_PASSWORD \
   --zipalign "$ANDROID_HOME/build-tools/34.0.0/zipalign" \
@@ -69,6 +71,8 @@ python tools/package_apk.py \
 
 > 若你的 base 原包仍需要 libggbridge.so，请保留它或修改脚本的跳过逻辑；本项目 v84/v55 发布包按上面流程构建并已验证。
 
+`v1.1.0` 的 `GG_Bridge_v86_net.apk` / `RLGG_Bridge_v57_net.apk` 使用已含 `loadLibrary("ggx")` 的 v84_clean / v55_clean 作为 base，只替换 `lib/arm64-v8a/libggx.so` 与 `lib/armeabi-v7a/libggx.so`。
+
 ## 5. 测试
 
 把 `lua/GG_IL2CPP_RemoteEngine_Test.lua` 放到 /sdcard，在 GG 或 RLGG 中执行。期望：
@@ -83,3 +87,9 @@ RESULT: PASS | PASS=9 FAIL=0 SKIP=0
 adb shell su -c 'ls -la /data/local/tmp | grep .ggx_ || echo TMP_CLEAN'
 adb shell su -c 'ls -la /sdcard | grep -E "ggx|il2cpp_engine" || echo SDCARD_CLEAN'
 ```
+
+网络层附加检查：把 `lua/GG_RLGG_Net.lua` 推到 `/sdcard/GG_RLGG_Net.lua`，把 `lua/GG_RLGG_封包工具.lua` 推到 `/sdcard/net_tool.lua`，在 GG/RLGG 执行 `net_tool.lua`：
+
+- “读取数据包”默认 `等待毫秒=0 / 最多=8`，应显示 `NETCAP n=8 helper_ms=1` 左右，并列出 UDP/TCP 载荷 hex。
+- “查看目标 socket 列表”应看到游戏 UDP lport 与 TCP lport。
+- 在 GG 与 RLGG 各运行一次工具，用“给另一个脚本发消息 / 读取另一个脚本发来的消息”应互传成功。

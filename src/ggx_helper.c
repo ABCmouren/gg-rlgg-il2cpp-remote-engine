@@ -16,10 +16,19 @@
 #include <dirent.h>
 #include <ctype.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <linux/if_ether.h>
+#include <net/if.h>
+#include <sys/time.h>
 
 #define TAG "GGXEngine"
 static char g_req[256] = "/sdcard/.ggx_req";
 static char g_resp[256] = "/sdcard/.ggx_resp";
+static char g_role[8] = "gg";
+static char g_cache_dir[256] = "/sdcard";
 #define GA_CI_MAX 262144
 #define GA_SEEN_SZ (1u << 20)
 
@@ -901,6 +910,913 @@ static int rebuild_index(int level) {
     return build_index();
 }
 
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_getfd
+#define SYS_pidfd_getfd 438
+#endif
+static int ggx_hex2buf(const char* s, unsigned char* out, int cap){
+    int n = 0;
+    while (*s) {
+        while (*s==' '||*s=='\t'||*s=='\r'||*s=='\n') s++;
+        if (!*s) break;
+        int hi=-1, lo=-1; char c=*s++;
+        if (c>='0'&&c<='9') hi=c-'0'; else if (c>='a'&&c<='f') hi=c-'a'+10; else if (c>='A'&&c<='F') hi=c-'A'+10; else return -2;
+        c=*s++;
+        if (c>='0'&&c<='9') lo=c-'0'; else if (c>='a'&&c<='f') lo=c-'a'+10; else if (c>='A'&&c<='F') lo=c-'A'+10; else return -2;
+        if (n>=cap) return -3;
+        out[n++]=(unsigned char)((hi<<4)|lo);
+    }
+    return n;
+}
+static unsigned long long ggx_scan_tcp(const char* path, int want_port, int* out_port){
+    FILE* f=fopen(path,"r"); if(!f) return 0;
+    char line[2048]; unsigned long long ino=0;
+    while (fgets(line,sizeof line,f)) {
+        char* save=NULL; char* tok=strtok_r(line," \t\r\n",&save); int idx=0;
+        char *rem=NULL,*st=NULL,*ino_s=NULL;
+        while(tok){ if(idx==2)rem=tok; else if(idx==3)st=tok; else if(idx==9)ino_s=tok; tok=strtok_r(NULL," \t\r\n",&save); idx++; }
+        if(!rem||!st||!ino_s||strcmp(st,"01")!=0) continue;
+        char* colon=strrchr(rem,':'); if(!colon) continue;
+        int rp=(int)strtol(colon+1,NULL,16);
+        if(want_port>0){ if(rp!=want_port) continue; } else { if(rp<8081||rp>8090) continue; }
+        ino=strtoull(ino_s,NULL,10); if(out_port) *out_port=rp; break;
+    }
+    fclose(f); return ino;
+}
+static unsigned long long ggx_find_rpc_inode(int pid, int* out_port){
+    char p[160]; int rp=0; unsigned long long ino=0;
+    snprintf(p,sizeof p,"/proc/%d/net/tcp",pid); ino=ggx_scan_tcp(p,8087,&rp);
+    if(!ino){ snprintf(p,sizeof p,"/proc/%d/net/tcp6",pid); ino=ggx_scan_tcp(p,8087,&rp); }
+    if(!ino){ rp=0; snprintf(p,sizeof p,"/proc/%d/net/tcp",pid); ino=ggx_scan_tcp(p,0,&rp); }
+    if(!ino){ snprintf(p,sizeof p,"/proc/%d/net/tcp6",pid); ino=ggx_scan_tcp(p,0,&rp); }
+    if(out_port) *out_port=rp; return ino;
+}
+static int ggx_find_fd(int pid, unsigned long long ino){
+    char p[128]; snprintf(p,sizeof p,"/proc/%d/fd",pid);
+    DIR* d=opendir(p); if(!d) return -1;
+    struct dirent* e; char want[64]; snprintf(want,sizeof want,"socket:[%llu]",ino);
+    while((e=readdir(d))){
+        if(e->d_name[0]<'0'||e->d_name[0]>'9') continue;
+        char lp[256], tgt[256]; snprintf(lp,sizeof lp,"%s/%s",p,e->d_name);
+        ssize_t n=readlink(lp,tgt,sizeof(tgt)-1); if(n<0) continue; tgt[n]=0;
+        if(strcmp(tgt,want)==0){ int fd=atoi(e->d_name); closedir(d); return fd; }
+    }
+    closedir(d); return -1;
+}
+static void ggx_rpc_send(int pid, const char* hex, char* resp, size_t cap){
+    static unsigned char buf[65536]; static unsigned char pk[262144];
+    int n=ggx_hex2buf(hex,buf,sizeof(buf));
+    if(n<12||n>4096){ snprintf(resp,cap,"ERR rpc-frame\n"); return; }
+    int port=0; unsigned long long ino=ggx_find_rpc_inode(pid,&port);
+    if(!ino){ snprintf(resp,cap,"ERR rpc-socket\n"); return; }
+    int tfd=ggx_find_fd(pid,ino); if(tfd<0){ snprintf(resp,cap,"ERR rpc-fd\n"); return; }
+    long pfd=syscall(SYS_pidfd_open,pid,0); if(pfd<0){ snprintf(resp,cap,"ERR rpc-pidfd=%d\n",errno); return; }
+    int cfd=(int)syscall(SYS_pidfd_getfd,pfd,tfd,0); if(cfd<0){ snprintf(resp,cap,"ERR rpc-getfd=%d\n",errno); close(pfd); return; }
+    unsigned int seq=((unsigned int)buf[8]<<24)|((unsigned int)buf[9]<<16)|((unsigned int)buf[10]<<8)|buf[11];
+    kill(pid,SIGSTOP); usleep(15000);
+    ssize_t sent=send(cfd,buf,(size_t)n,MSG_NOSIGNAL);
+    if(sent!=(ssize_t)n){ kill(pid,SIGCONT); close(cfd); close(pfd); snprintf(resp,cap,"ERR rpc-send=%d\n",errno); return; }
+    ssize_t got=0; int total=-1;
+    for(int i=0;i<60;i++){
+        got=recv(cfd,pk,sizeof(pk),MSG_PEEK|MSG_DONTWAIT);
+        if(got>=4&&total<0) total=((int)pk[0]<<16)|((int)pk[1]<<8)|pk[2];
+        if(got>0&&total>0&&got>=total) break;
+        usleep(50000);
+    }
+    int found=0, flag=0, errcode=0;
+    if(got>0){
+        ssize_t o=0;
+        while(o+8<=got){
+            int fl=((int)pk[o]<<16)|((int)pk[o+1]<<8)|pk[o+2]; if(fl<8||o+fl>got) break;
+            unsigned int k=((unsigned int)pk[o+4]<<24)|((unsigned int)pk[o+5]<<16)|((unsigned int)pk[o+6]<<8)|pk[o+7];
+            if(k==seq){ found=1; flag=pk[o+3]; if((flag>>3)==1&&o+10<=got) errcode=((int)pk[o+8]<<8)|pk[o+9]; break; }
+            o+=fl;
+        }
+    }
+    kill(pid,SIGCONT); close(cfd); close(pfd);
+    if(found && (flag>>3)==1) snprintf(resp,cap,"RPC err=%d flag=%d port=%d\n",errcode,flag,port);
+    else if(found) snprintf(resp,cap,"RPC ok flag=%d port=%d\n",flag,port);
+    else snprintf(resp,cap,"RPC timeout port=%d\n",port);
+}
+
+/* ------------------------------------------------------------------ */
+/* Room scene UDP: capture the game's next valid data heartbeat with    */
+/* AF_PACKET, stop the game briefly, clone its own UDP socket through   */
+/* pidfd_getfd and send ReqRoomSetClothes/ReqRoomDress with ShareCloth. */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    unsigned char tmpl[256];
+    int tmpl_len;
+    int lport, rport;
+    unsigned char rip4[4];
+    char rip[32];
+    uint64_t epoch_ms;
+} ggx_udp_cap_t;
+
+static uint64_t ggx_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static uint64_t ggx_epoch_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)tv.tv_usec / 1000ULL;
+}
+
+static int ggx_ino_in_list(uint64_t ino, const uint64_t* list, int n) {
+    for (int i = 0; i < n; i++) if (list[i] == ino) return 1;
+    return 0;
+}
+
+static int ggx_udp_ports_for_pid(int pid, int* ports, int maxp) {
+    uint64_t inos[1024];
+    int nino = 0;
+    char p[128];
+    snprintf(p, sizeof(p), "/proc/%d/fd", pid);
+    DIR* d = opendir(p);
+    if (!d) return 0;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char lp[256], tgt[256];
+        snprintf(lp, sizeof(lp), "%s/%s", p, e->d_name);
+        ssize_t n = readlink(lp, tgt, sizeof(tgt) - 1);
+        if (n <= 0) continue;
+        tgt[n] = 0;
+        unsigned long long ino = 0;
+        if (sscanf(tgt, "socket:[%llu]", &ino) == 1 && nino < 1024) inos[nino++] = (uint64_t)ino;
+    }
+    closedir(d);
+    if (!nino) return 0;
+    char up[160];
+    snprintf(up, sizeof(up), "/proc/%d/net/udp", pid);
+    FILE* f = fopen(up, "r");
+    if (!f) return 0;
+    char line[2048];
+    int np = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char* save = NULL;
+        char* tok = strtok_r(line, " \t\r\n", &save);
+        int idx = 0;
+        char* local = NULL;
+        unsigned long long ino = 0;
+        while (tok) {
+            if (idx == 1) local = tok;
+            else if (idx == 9) ino = strtoull(tok, NULL, 10);
+            tok = strtok_r(NULL, " \t\r\n", &save);
+            idx++;
+        }
+        if (!local || !ino) continue;
+        if (!ggx_ino_in_list((uint64_t)ino, inos, nino)) continue;
+        char* colon = strrchr(local, ':');
+        if (!colon) continue;
+        int lp = (int)strtol(colon + 1, NULL, 16);
+        int seen = 0;
+        for (int i = 0; i < np; i++) if (ports[i] == lp) { seen = 1; break; }
+        if (!seen && np < maxp) ports[np++] = lp;
+    }
+    fclose(f);
+    return np;
+}
+
+/* Parse outgoing/incoming IPv4 UDP. AF_PACKET on this device delivers an
+ * Ethernet header; accept the 16-byte Linux cooked header as a fallback. */
+static int ggx_udp_parse(const unsigned char* b, int n, int* sport, int* dport,
+                         unsigned char sip[4], unsigned char dip[4],
+                         const unsigned char** pay, int* plen) {
+    int off = -1;
+    if (n >= 14 && (((unsigned)b[12] << 8) | b[13]) == 0x0800) off = 14;
+    else if (n >= 16 && (((unsigned)b[14] << 8) | b[15]) == 0x0800) off = 16;
+    else return 0;
+    if (n < off + 20) return 0;
+    const unsigned char* ip = b + off;
+    if ((ip[0] >> 4) != 4) return 0;
+    int ihl = (ip[0] & 15) * 4;
+    if (ihl < 20 || n < off + ihl + 8 || ip[9] != 17) return 0;
+    int tot = ((int)ip[2] << 8) | ip[3];
+    if (tot < ihl + 8) return 0;
+    if (off + tot > n) tot = n - off;
+    const unsigned char* u = ip + ihl;
+    int ulen = ((int)u[4] << 8) | u[5];
+    if (ulen < 8) return 0;
+    int l = ulen - 8;
+    if (ihl + 8 + l > tot) l = tot - ihl - 8;
+    if (l < 0) return 0;
+    *sport = ((int)u[0] << 8) | u[1];
+    *dport = ((int)u[2] << 8) | u[3];
+    memcpy(sip, ip + 12, 4);
+    memcpy(dip, ip + 16, 4);
+    *pay = u + 8;
+    *plen = l;
+    return 1;
+}
+
+static int ggx_udp_take_candidate(const unsigned char* b, int n, const int* ports, int np,
+                                  ggx_udp_cap_t* out) {
+    int sport = 0, dport = 0, plen = 0;
+    unsigned char sip[4], dip[4];
+    const unsigned char* pay = NULL;
+    if (!ggx_udp_parse(b, n, &sport, &dport, sip, dip, &pay, &plen)) return 0;
+    int match = 0;
+    for (int i = 0; i < np; i++) if (ports[i] == sport) { match = 1; break; }
+    if (!match || plen < 18) return 0;
+    if ((pay[1] & 0x0f) != 4) return 0;
+    if (pay[14] != 0 || pay[15] != 3) return 0;
+    out->tmpl_len = plen > (int)sizeof(out->tmpl) ? (int)sizeof(out->tmpl) : plen;
+    memcpy(out->tmpl, pay, (size_t)out->tmpl_len);
+    out->lport = sport;
+    out->rport = dport;
+    memcpy(out->rip4, dip, 4);
+    if (!inet_ntop(AF_INET, dip, out->rip, sizeof(out->rip))) out->rip[0] = 0;
+    out->epoch_ms = ggx_epoch_ms();
+    return 1;
+}
+
+static int ggx_udp_cap_open(void) {
+    int s = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (s < 0) return -1;
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+    int rb = 4 * 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
+    return s;
+}
+
+static int ggx_udp_capture_and_stop(int s, int pid, ggx_udp_cap_t* out, int timeout_ms) {
+    int ports[128];
+    int np = ggx_udp_ports_for_pid(pid, ports, 128);
+    if (np <= 0) return -2;
+    memset(out, 0, sizeof(*out));
+    unsigned char b[4096];
+    int found = 0;
+    uint64_t t0 = ggx_mono_ms();
+    for (;;) {
+        for (;;) {
+            ssize_t n = recv(s, b, sizeof(b), MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n > 0 && ggx_udp_take_candidate(b, (int)n, ports, np, out)) found = 1;
+        }
+        if (found) break;
+        if (ggx_mono_ms() - t0 >= (uint64_t)timeout_ms) return -3;
+        usleep(2000);
+    }
+    if (kill(pid, SIGSTOP) != 0) return -4;
+    /* Collect any last frame already queued before the stop landed. */
+    uint64_t end = ggx_mono_ms() + 90;
+    while (ggx_mono_ms() < end) {
+        ssize_t n = recv(s, b, sizeof(b), MSG_DONTWAIT);
+        if (n > 0) ggx_udp_take_candidate(b, (int)n, ports, np, out);
+        else usleep(1000);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Background AF_PACKET sniffer + recent packet ring.                   */
+/* This keeps the latest UDP/TCP payloads (read: NETCAP) and the latest */
+/* room heartbeat header (send: UDPDRESS) in memory, so calls normally  */
+/* return immediately instead of waiting for the next 6~7 s heartbeat.  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int proto;
+    unsigned char sip[4], dip[4];
+    int sport, dport;
+    const unsigned char* pay;
+    int plen;
+} ggx_l4_t;
+
+static int ggx_net_parse(const unsigned char* b, int n, ggx_l4_t* o) {
+    int off = -1;
+    if (n >= 14 && (((unsigned)b[12] << 8) | b[13]) == 0x0800) off = 14;
+    else if (n >= 16 && (((unsigned)b[14] << 8) | b[15]) == 0x0800) off = 16;
+    else return 0;
+    if (n < off + 20) return 0;
+    const unsigned char* ip = b + off;
+    if ((ip[0] >> 4) != 4) return 0;
+    int ihl = (ip[0] & 15) * 4;
+    if (ihl < 20 || off + ihl + 8 > n) return 0;
+    int proto = ip[9];
+    if (proto != 6 && proto != 17) return 0;
+    if ((((int)ip[6] & 0x1f) << 8 | ip[7]) != 0) return 0;
+    int tot = ((int)ip[2] << 8) | ip[3];
+    if (tot < ihl + 8) return 0;
+    if (off + tot > n) tot = n - off;
+    const unsigned char* l4 = ip + ihl;
+    int l4len = tot - ihl;
+    if (l4len < 8) return 0;
+    int plen = 0;
+    if (proto == 17) {
+        int ulen = ((int)l4[4] << 8) | l4[5];
+        if (ulen < 8) return 0;
+        plen = ulen - 8;
+        if (plen > l4len - 8) plen = l4len - 8;
+    } else {
+        int thl = (l4[12] >> 4) * 4;
+        if (thl < 20 || l4len < thl) return 0;
+        plen = l4len - thl;
+    }
+    if (plen < 0) return 0;
+    o->proto = proto;
+    memcpy(o->sip, ip + 12, 4);
+    memcpy(o->dip, ip + 16, 4);
+    o->sport = ((int)l4[0] << 8) | l4[1];
+    o->dport = ((int)l4[2] << 8) | l4[3];
+    o->pay = (proto == 17) ? (l4 + 8) : (l4 + (l4[12] >> 4) * 4);
+    o->plen = plen;
+    return 1;
+}
+
+#define GGX_PKT_RING 512
+#define GGX_PKT_PAYLOAD 1024
+typedef struct {
+    uint64_t seq;
+    uint64_t mono_ms;
+    unsigned char proto;
+    unsigned short sport, dport;
+    unsigned char sip[4], dip[4];
+    unsigned short plen;
+    unsigned char pay[GGX_PKT_PAYLOAD];
+} ggx_pkt_t;
+static ggx_pkt_t g_pkt_ring[GGX_PKT_RING];
+static int g_pkt_head = 0, g_pkt_count = 0;
+static uint64_t g_pkt_seq = 0;
+static pthread_mutex_t g_pkt_mu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    int used;
+    int lport, rport;
+    unsigned char rip4[4];
+    uint64_t seq;
+    uint64_t epoch_ms;
+    int tmpl_len;
+    unsigned char tmpl[64];
+} ggx_flow_t;
+#define GGX_FLOW_N 32
+static ggx_flow_t g_flows[GGX_FLOW_N];
+static uint64_t g_flow_seq = 0;
+static pthread_mutex_t g_flow_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int g_sniffer_state = 0; /* 0 starting, 1 running, -1 failed */
+
+static void ggx_sniffer_add(const ggx_l4_t* l4) {
+    int len = l4->plen;
+    if (len <= 0) return;
+    if (len > GGX_PKT_PAYLOAD) len = GGX_PKT_PAYLOAD;
+    pthread_mutex_lock(&g_pkt_mu);
+    ggx_pkt_t* p = &g_pkt_ring[g_pkt_head];
+    memset(p, 0, sizeof(*p));
+    p->seq = ++g_pkt_seq;
+    p->mono_ms = ggx_mono_ms();
+    p->proto = (unsigned char)l4->proto;
+    p->sport = (unsigned short)l4->sport;
+    p->dport = (unsigned short)l4->dport;
+    memcpy(p->sip, l4->sip, 4);
+    memcpy(p->dip, l4->dip, 4);
+    p->plen = (unsigned short)len;
+    memcpy(p->pay, l4->pay, (size_t)len);
+    g_pkt_head = (g_pkt_head + 1) % GGX_PKT_RING;
+    if (g_pkt_count < GGX_PKT_RING) g_pkt_count++;
+    pthread_mutex_unlock(&g_pkt_mu);
+}
+
+static void ggx_sniffer_flow(const ggx_l4_t* l4) {
+    if (l4->proto != 17 || l4->plen < 18) return;
+    const unsigned char* p = l4->pay;
+    if ((p[1] & 0x0f) != 4) return;
+    if (p[14] != 0 || p[15] != 3) return;
+    pthread_mutex_lock(&g_flow_mu);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < GGX_FLOW_N; i++) {
+        if (!g_flows[i].used) { slot = i; break; }
+        if (g_flows[i].lport == l4->sport && g_flows[i].rport == l4->dport &&
+            memcmp(g_flows[i].rip4, l4->dip, 4) == 0) { slot = i; break; }
+        if (g_flows[i].seq < g_flows[oldest].seq) oldest = i;
+    }
+    if (slot < 0) slot = oldest;
+    ggx_flow_t* f = &g_flows[slot];
+    memset(f, 0, sizeof(*f));
+    f->used = 1;
+    f->lport = l4->sport; f->rport = l4->dport;
+    memcpy(f->rip4, l4->dip, 4);
+    f->seq = ++g_flow_seq;
+    f->epoch_ms = ggx_epoch_ms();
+    f->tmpl_len = l4->plen > (int)sizeof(f->tmpl) ? (int)sizeof(f->tmpl) : l4->plen;
+    memcpy(f->tmpl, p, (size_t)f->tmpl_len);
+    pthread_mutex_unlock(&g_flow_mu);
+}
+
+static void* ggx_sniffer_loop(void* unused) {
+    (void)unused;
+    int s = ggx_udp_cap_open();
+    if (s < 0) { g_sniffer_state = -1; return NULL; }
+    g_sniffer_state = 1;
+    unsigned char b[4096];
+    for (;;) {
+        ssize_t n = recv(s, b, sizeof(b), MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) usleep(5000);
+            else usleep(1000);
+            continue;
+        }
+        ggx_l4_t l4;
+        if (n > 0 && ggx_net_parse(b, (int)n, &l4)) {
+            if (l4.plen > 0) ggx_sniffer_add(&l4);
+            ggx_sniffer_flow(&l4);
+        }
+    }
+    return NULL;
+}
+
+static void ggx_start_sniffer(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, ggx_sniffer_loop, NULL) == 0) pthread_detach(th);
+    else g_sniffer_state = -1;
+}
+
+static int ggx_udp_find_flow(int pid, ggx_udp_cap_t* out, int wait_ms) {
+    int ports[128];
+    int np = ggx_udp_ports_for_pid(pid, ports, 128);
+    if (np <= 0) return -2;
+    uint64_t t0 = ggx_mono_ms();
+    for (;;) {
+        ggx_flow_t best;
+        memset(&best, 0, sizeof(best));
+        int found = 0;
+        uint64_t now = ggx_epoch_ms();
+        pthread_mutex_lock(&g_flow_mu);
+        for (int i = 0; i < GGX_FLOW_N; i++) {
+            ggx_flow_t* f = &g_flows[i];
+            if (!f->used || !f->tmpl_len) continue;
+            if (now < f->epoch_ms || now - f->epoch_ms > 30000) continue;
+            int match = 0;
+            for (int k = 0; k < np; k++) if (ports[k] == f->lport) { match = 1; break; }
+            if (!match) continue;
+            if (!found || f->seq > best.seq) { best = *f; found = 1; }
+        }
+        pthread_mutex_unlock(&g_flow_mu);
+        if (found) {
+            memset(out, 0, sizeof(*out));
+            out->tmpl_len = best.tmpl_len;
+            memcpy(out->tmpl, best.tmpl, (size_t)best.tmpl_len);
+            out->lport = best.lport; out->rport = best.rport;
+            memcpy(out->rip4, best.rip4, 4);
+            inet_ntop(AF_INET, best.rip4, out->rip, sizeof(out->rip));
+            out->epoch_ms = best.epoch_ms;
+            return 0;
+        }
+        if (wait_ms <= 0 || ggx_mono_ms() - t0 >= (uint64_t)wait_ms) return -3;
+        usleep(2000);
+    }
+}
+
+static int ggx_pb_varint(unsigned char* p, uint64_t v) {
+    int n = 0;
+    do {
+        unsigned char b = (unsigned char)(v & 0x7f);
+        v >>= 7;
+        if (v) b |= 0x80;
+        p[n++] = b;
+    } while (v);
+    return n;
+}
+
+static int ggx_build_room_frame(const ggx_udp_cap_t* cap, int cmd, const uint32_t* ids, int nid,
+                                int share, uint64_t now_epoch_ms, unsigned char* f, int capn) {
+    if (cap->tmpl_len < 18 || capn < 1024) return -1;
+    unsigned char idb[512];
+    int ilen = 0;
+    for (int i = 0; i < nid; i++) {
+        if (ilen + 8 > (int)sizeof(idb)) return -1;
+        ilen += ggx_pb_varint(idb + ilen, ids[i]);
+    }
+    memset(f, 0, 18);
+    memcpy(f, cap->tmpl, 18);
+    uint64_t dt = now_epoch_ms > cap->epoch_ms ? now_epoch_ms - cap->epoch_ms : 0;
+    if (dt > 60000) dt = 60000;
+    uint32_t ts = (uint32_t)(f[8] | ((uint32_t)f[9] << 8) | ((uint32_t)f[10] << 16) | ((uint32_t)f[11] << 24));
+    ts += (uint32_t)dt;
+    uint16_t sn = (uint16_t)((f[6] | ((uint16_t)f[7] << 8)) + 1);
+    uint16_t idx = (uint16_t)((f[12] | ((uint16_t)f[13] << 8)) + 1);
+    f[6] = sn & 0xff; f[7] = sn >> 8;
+    f[8] = ts & 0xff; f[9] = (ts >> 8) & 0xff; f[10] = (ts >> 16) & 0xff; f[11] = (ts >> 24) & 0xff;
+    f[12] = idx & 0xff; f[13] = idx >> 8;
+    f[14] = 0; f[15] = 3;
+    f[16] = (unsigned char)(cmd >> 8); f[17] = (unsigned char)(cmd & 0xff);
+    int p = 18;
+    if (cmd == 44) {
+        f[p++] = 0x0a;
+        p += ggx_pb_varint(f + p, (uint64_t)ilen);
+        if (p + ilen + 8 > capn) return -1;
+        memcpy(f + p, idb, (size_t)ilen); p += ilen;
+        f[p++] = 0x20; f[p++] = 1;
+        if (share) { f[p++] = 0x28; f[p++] = 1; }
+    } else if (cmd == 24 && nid == 1) {
+        f[p++] = 0x08; f[p++] = 1;
+        f[p++] = 0x10; p += ggx_pb_varint(f + p, ids[0]);
+        f[p++] = 0x18; f[p++] = 1;
+        if (share) { f[p++] = 0x20; f[p++] = 1; }
+    } else return -1;
+    f[0] = (unsigned char)((f[1] + f[2] + f[3] + p) & 0xff);
+    return p;
+}
+
+static unsigned long long ggx_udp_inode_for_port(int pid, int lport) {
+    char path[160];
+    snprintf(path, sizeof(path), "/proc/%d/net/udp", pid);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char line[2048];
+    unsigned long long ino = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char* save = NULL;
+        char* tok = strtok_r(line, " \t\r\n", &save);
+        int idx = 0;
+        char* local = NULL;
+        unsigned long long xino = 0;
+        while (tok) {
+            if (idx == 1) local = tok;
+            else if (idx == 9) xino = strtoull(tok, NULL, 10);
+            tok = strtok_r(NULL, " \t\r\n", &save);
+            idx++;
+        }
+        if (!local || !xino) continue;
+        char* colon = strrchr(local, ':');
+        if (!colon) continue;
+        int lp = (int)strtol(colon + 1, NULL, 16);
+        if (lp == lport) { ino = xino; break; }
+    }
+    fclose(f);
+    return ino;
+}
+
+static int ggx_send_dup_udp(int pid, int lport, const unsigned char rip4[4], int rport,
+                            const unsigned char* data, int len, char* err, size_t errcap) {
+    unsigned long long ino = ggx_udp_inode_for_port(pid, lport);
+    if (!ino) { snprintf(err, errcap, "ERR udp-inode lport=%d", lport); return -1; }
+    int tfd = ggx_find_fd(pid, ino);
+    if (tfd < 0) { snprintf(err, errcap, "ERR udp-fd ino=%llu", ino); return -1; }
+    long pfd = syscall(SYS_pidfd_open, pid, 0);
+    if (pfd < 0) { snprintf(err, errcap, "ERR udp-pidfd=%d", errno); return -1; }
+    int cfd = (int)syscall(SYS_pidfd_getfd, pfd, tfd, 0);
+    if (cfd < 0) { snprintf(err, errcap, "ERR udp-getfd=%d tfd=%d", errno, tfd); close(pfd); return -1; }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)rport);
+    memcpy(&sa.sin_addr, rip4, 4);
+    ssize_t sent = sendto(cfd, data, (size_t)len, 0, (struct sockaddr*)&sa, sizeof(sa));
+    int e = errno;
+    close(cfd); close(pfd);
+    if (sent != (ssize_t)len) { snprintf(err, errcap, "ERR udp-send sent=%zd len=%d errno=%d", sent, len, e); return -1; }
+    return 0;
+}
+
+static int ggx_udp_wait_reply(int s, int lport, int rport, int cmd, unsigned char* out, int outcap, int timeout_ms) {
+    unsigned char b[4096];
+    uint64_t t0 = ggx_mono_ms();
+    for (;;) {
+        for (;;) {
+            ssize_t n = recv(s, b, sizeof(b), MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n <= 0) continue;
+            int sport = 0, dport = 0, plen = 0;
+            unsigned char sip[4], dip[4];
+            const unsigned char* pay = NULL;
+            if (!ggx_udp_parse(b, (int)n, &sport, &dport, sip, dip, &pay, &plen)) continue;
+            if (dport != lport || sport != rport || plen < 14) continue;
+            if (pay[10] != 0 || pay[11] != 3) continue;
+            int rcmd = ((int)pay[12] << 8) | pay[13];
+            if (rcmd != cmd && rcmd != 4) continue;
+            int cp = plen > outcap ? outcap : plen;
+            memcpy(out, pay, (size_t)cp);
+            return cp;
+        }
+        if (ggx_mono_ms() - t0 >= (uint64_t)timeout_ms) return -1;
+        usleep(2000);
+    }
+}
+
+static void ggx_hex_encode(const unsigned char* b, int n, char* out) {
+    static const char* H = "0123456789abcdef";
+    for (int i = 0; i < n; i++) { out[i * 2] = H[b[i] >> 4]; out[i * 2 + 1] = H[b[i] & 15]; }
+    out[n * 2] = 0;
+}
+
+static void ggx_fmt_ip4(const unsigned char ip[4], char* out, size_t cap) {
+    snprintf(out, cap, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+}
+
+static void ggx_proc_addr(const char* s, char* out, size_t cap) {
+    char tmp[80];
+    snprintf(tmp, sizeof(tmp), "%s", s);
+    char* colon = strrchr(tmp, ':');
+    if (!colon) { snprintf(out, cap, "%s", s); return; }
+    *colon = 0;
+    unsigned int a = (unsigned int)strtoul(tmp, NULL, 16);
+    int p = (int)strtoul(colon + 1, NULL, 16);
+    snprintf(out, cap, "%u.%u.%u.%u:%d", a & 255, (a >> 8) & 255, (a >> 16) & 255, (a >> 24) & 255, p);
+}
+
+static void ggx_netlist(int pid, char* resp, size_t cap) {
+    int up[128], tp[128];
+    int nu = ggx_udp_ports_for_pid(pid, up, 128);
+    /* TCP local ports: same proc/net parser, separate file. */
+    int nt = 0;
+    {
+        uint64_t inos[1024]; int nino = 0;
+        char fdpath[128]; snprintf(fdpath, sizeof(fdpath), "/proc/%d/fd", pid);
+        DIR* d = opendir(fdpath);
+        if (d) {
+            struct dirent* e;
+            while ((e = readdir(d)) != NULL) {
+                if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+                char lp[256], tgt[256]; snprintf(lp, sizeof(lp), "%s/%s", fdpath, e->d_name);
+                ssize_t n = readlink(lp, tgt, sizeof(tgt) - 1);
+                if (n <= 0) continue; tgt[n] = 0;
+                unsigned long long ino = 0;
+                if (sscanf(tgt, "socket:[%llu]", &ino) == 1 && nino < 1024) inos[nino++] = (uint64_t)ino;
+            }
+            closedir(d);
+        }
+        char path[160]; snprintf(path, sizeof(path), "/proc/%d/net/tcp", pid);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            char line[2048];
+            while (fgets(line, sizeof(line), f)) {
+                char* save = NULL; char* tok = strtok_r(line, " \t\r\n", &save);
+                int idx = 0; char* local = NULL; unsigned long long ino = 0;
+                while (tok) {
+                    if (idx == 1) local = tok;
+                    else if (idx == 9) ino = strtoull(tok, NULL, 10);
+                    tok = strtok_r(NULL, " \t\r\n", &save); idx++;
+                }
+                if (!local || !ino || !ggx_ino_in_list((uint64_t)ino, inos, nino)) continue;
+                char* colon = strrchr(local, ':'); if (!colon) continue;
+                int lp = (int)strtol(colon + 1, NULL, 16);
+                int seen = 0;
+                for (int i = 0; i < nt; i++) if (tp[i] == lp) { seen = 1; break; }
+                if (!seen && nt < 128) tp[nt++] = lp;
+            }
+            fclose(f);
+        }
+    }
+    char* items = (char*)malloc(24000);
+    if (!items) { snprintf(resp, cap, "ERR netlist-oom\n"); return; }
+    int o = 0, n = 0; items[0] = 0;
+    const char* names[2] = { "udp", "tcp" };
+    for (int pi = 0; pi < 2; pi++) {
+        char path[160]; snprintf(path, sizeof(path), "/proc/%d/net/%s", pid, names[pi]);
+        FILE* f = fopen(path, "r"); if (!f) continue;
+        char line[2048];
+        while (fgets(line, sizeof(line), f)) {
+            char* save = NULL; char* tok = strtok_r(line, " \t\r\n", &save);
+            int idx = 0; char *local = NULL, *rem = NULL, *st = NULL; unsigned long long ino = 0;
+            while (tok) {
+                if (idx == 1) local = tok;
+                else if (idx == 2) rem = tok;
+                else if (idx == 3) st = tok;
+                else if (idx == 9) ino = strtoull(tok, NULL, 10);
+                tok = strtok_r(NULL, " \t\r\n", &save); idx++;
+            }
+            if (!local || !rem || !st || !ino) continue;
+            char* colon = strrchr(local, ':'); if (!colon) continue;
+            int lp = (int)strtol(colon + 1, NULL, 16);
+            int selfport = 0;
+            const int* arr = pi ? tp : up; int an = pi ? nt : nu;
+            for (int i = 0; i < an; i++) if (arr[i] == lp) { selfport = 1; break; }
+            if (!selfport) continue;
+            char la[32], ra[32]; ggx_proc_addr(local, la, sizeof(la)); ggx_proc_addr(rem, ra, sizeof(ra));
+            char one[240];
+            int m = snprintf(one, sizeof(one), " item=%s,%d,%s,%s,%s,%llu", names[pi], lp, la, ra, st, ino);
+            if (m > 0 && o + m < 24000) { memcpy(items + o, one, (size_t)m + 1); o += m; n++; }
+        }
+        fclose(f);
+    }
+    snprintf(resp, cap, "NETLIST n=%d%s\n", n, items);
+    free(items);
+}
+
+static int ggx_pkt_dir(const ggx_pkt_t* p, const int* up, int nu, const int* tp, int nt) {
+    const int* arr = (p->proto == 17) ? up : tp;
+    int n = (p->proto == 17) ? nu : nt;
+    for (int i = 0; i < n; i++) if (arr[i] == (int)p->sport) return 0; /* out */
+    for (int i = 0; i < n; i++) if (arr[i] == (int)p->dport) return 1; /* in */
+    return -1;
+}
+
+static void ggx_netcap(int pid, int timeout_ms, int max, char* resp, size_t cap) {
+    int up[128], tp[128];
+    int nu = ggx_udp_ports_for_pid(pid, up, 128);
+    int nt = 0;
+    /* TCP local-port list is built through NETLIST's helper logic. To keep NETCAP independent and
+     * simple, read /proc/<pid>/net/tcp and keep every TCP local port owned by the target process. */
+    {
+        char path[160]; snprintf(path, sizeof(path), "/proc/%d/net/tcp", pid);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            char line[2048];
+            /* derive target uid to avoid counting unrelated TCP sockets */
+            int target_uid = -1;
+            char sp[64]; snprintf(sp, sizeof(sp), "/proc/%d/status", pid);
+            FILE* sf = fopen(sp, "r");
+            if (sf) { char sl[256]; while (fgets(sl, sizeof(sl), sf)) { if (sscanf(sl, "Uid:\t%d", &target_uid) == 1) break; } fclose(sf); }
+            while (fgets(line, sizeof(line), f)) {
+                char* save = NULL; char* tok = strtok_r(line, " \t\r\n", &save);
+                int idx = 0; char* local = NULL; int uid = -1;
+                while (tok) {
+                    if (idx == 1) local = tok; else if (idx == 7) uid = atoi(tok);
+                    tok = strtok_r(NULL, " \t\r\n", &save); idx++;
+                }
+                if (!local || uid != target_uid) continue;
+                char* colon = strrchr(local, ':'); if (!colon) continue;
+                int lp = (int)strtol(colon + 1, NULL, 16);
+                int seen = 0; for (int i = 0; i < nt; i++) if (tp[i] == lp) { seen = 1; break; }
+                if (!seen && nt < 128) tp[nt++] = lp;
+            }
+            fclose(f);
+        }
+    }
+    if (max < 1) max = 1; if (max > 32) max = 32;
+    if (timeout_ms < 0) timeout_ms = 0; if (timeout_ms > 30000) timeout_ms = 30000;
+    ggx_pkt_t chosen[32];
+    int n = 0;
+    uint64_t t0 = ggx_mono_ms();
+    uint64_t since;
+    pthread_mutex_lock(&g_pkt_mu);
+    since = (timeout_ms == 0) ? 0 : g_pkt_seq;
+    pthread_mutex_unlock(&g_pkt_mu);
+    for (;;) {
+        int full = 0;
+        pthread_mutex_lock(&g_pkt_mu);
+        int cnt = g_pkt_count, head = g_pkt_head;
+        for (int k = 0; k < cnt; k++) {
+            int idx = (head - cnt + k + GGX_PKT_RING) % GGX_PKT_RING;
+            ggx_pkt_t* p = &g_pkt_ring[idx];
+            if (p->seq <= since) continue;
+            since = p->seq;
+            if (ggx_pkt_dir(p, up, nu, tp, nt) < 0) continue;
+            if (n < max) chosen[n++] = *p;
+            else { memmove(chosen, chosen + 1, (size_t)(max - 1) * sizeof(chosen[0])); chosen[max - 1] = *p; }
+            if (timeout_ms > 0 && n >= max) { full = 1; break; }
+        }
+        pthread_mutex_unlock(&g_pkt_mu);
+        if (full || timeout_ms == 0) break;
+        if (ggx_mono_ms() - t0 >= (uint64_t)timeout_ms) break;
+        usleep(2000);
+    }
+    char* items = (char*)malloc(120000);
+    if (!items) { snprintf(resp, cap, "ERR netcap-oom\n"); return; }
+    int o = 0; items[0] = 0;
+    for (int i = 0; i < n; i++) {
+        ggx_pkt_t* p = &chosen[i];
+        int dir = ggx_pkt_dir(p, up, nu, tp, nt);
+        char sip[24], dip[24], hex[GGX_PKT_PAYLOAD * 2 + 1];
+        ggx_fmt_ip4(p->sip, sip, sizeof(sip)); ggx_fmt_ip4(p->dip, dip, sizeof(dip));
+        ggx_hex_encode(p->pay, p->plen, hex);
+        uint64_t rel = p->mono_ms >= t0 ? p->mono_ms - t0 : 0;
+        char one[2600];
+        int m = snprintf(one, sizeof(one), " item=%llu,%s,%s,%s,%d,%s,%d,%d,%s",
+                         (unsigned long long)rel, dir ? "in" : "out", (p->proto == 17) ? "udp" : "tcp",
+                         sip, (int)p->sport, dip, (int)p->dport, (int)p->plen, hex);
+        if (m > 0 && o + m < 120000) { memcpy(items + o, one, (size_t)m + 1); o += m; }
+    }
+    snprintf(resp, cap, "NETCAP n=%d ms=%llu%s\n", n, (unsigned long long)(ggx_mono_ms() - t0), items);
+    free(items);
+}
+
+static unsigned long long ggx_tcp_inode_for_port(int pid, int lport) {
+    char path[160]; snprintf(path, sizeof(path), "/proc/%d/net/tcp", pid);
+    FILE* f = fopen(path, "r"); if (!f) return 0;
+    char line[2048]; unsigned long long ino = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char* save = NULL; char* tok = strtok_r(line, " \t\r\n", &save);
+        int idx = 0; char* local = NULL; unsigned long long xino = 0;
+        while (tok) { if (idx == 1) local = tok; else if (idx == 9) xino = strtoull(tok, NULL, 10); tok = strtok_r(NULL, " \t\r\n", &save); idx++; }
+        if (!local || !xino) continue;
+        char* colon = strrchr(local, ':'); if (!colon) continue;
+        if ((int)strtol(colon + 1, NULL, 16) == lport) { ino = xino; break; }
+    }
+    fclose(f); return ino;
+}
+
+static int ggx_send_dup_tcp(int pid, int lport, const unsigned char* data, int len, char* err, size_t errcap) {
+    unsigned long long ino = ggx_tcp_inode_for_port(pid, lport);
+    if (!ino) { snprintf(err, errcap, "ERR tcp-inode lport=%d", lport); return -1; }
+    int tfd = ggx_find_fd(pid, ino);
+    if (tfd < 0) { snprintf(err, errcap, "ERR tcp-fd ino=%llu", ino); return -1; }
+    long pfd = syscall(SYS_pidfd_open, pid, 0);
+    if (pfd < 0) { snprintf(err, errcap, "ERR tcp-pidfd=%d", errno); return -1; }
+    int cfd = (int)syscall(SYS_pidfd_getfd, pfd, tfd, 0);
+    if (cfd < 0) { snprintf(err, errcap, "ERR tcp-getfd=%d tfd=%d", errno, tfd); close(pfd); return -1; }
+    ssize_t sent = send(cfd, data, (size_t)len, MSG_NOSIGNAL);
+    int e = errno; close(cfd); close(pfd);
+    if (sent != (ssize_t)len) { snprintf(err, errcap, "ERR tcp-send sent=%zd len=%d errno=%d", sent, len, e); return -1; }
+    return 0;
+}
+
+static void ggx_peer_inbox_path(int own, char* out, size_t cap) {
+    const char* dir;
+    if (own) dir = g_cache_dir[0] ? g_cache_dir : "/sdcard";
+    else dir = (strcmp(g_role, "rlgg") == 0) ? "/data/user/0/com.tprmc.l/cache" : "/data/user/0/com.eec6e1e69aeee6f6/cache";
+    snprintf(out, cap, "%s/.ggx_peer_inbox", dir);
+}
+
+static void ggx_peer_send(const char* msg, char* resp, size_t cap) {
+    if (!msg || !*msg) { snprintf(resp, cap, "ERR peer-empty\n"); return; }
+    char path[320]; ggx_peer_inbox_path(0, path, sizeof(path));
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) { snprintf(resp, cap, "ERR peer-open errno=%d\n", errno); return; }
+    size_t len = strlen(msg);
+    ssize_t wr = write(fd, msg, len);
+    if (wr == (ssize_t)len) wr = write(fd, "\n", 1);
+    close(fd); chmod(path, 0666);
+    if (wr != 1) { snprintf(resp, cap, "ERR peer-write errno=%d\n", errno); return; }
+    snprintf(resp, cap, "PEERSEND ok bytes=%zu\n", len);
+}
+
+static void ggx_peer_pop(char* resp, size_t cap) {
+    char path[320]; ggx_peer_inbox_path(1, path, sizeof(path));
+    int fd = open(path, O_RDWR);
+    if (fd < 0) { snprintf(resp, cap, "PEERPOP none\n"); return; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); unlink(path); snprintf(resp, cap, "PEERPOP none\n"); return; }
+    size_t sz = (size_t)st.st_size; if (sz > 65535) sz = 65535;
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) { close(fd); snprintf(resp, cap, "ERR peer-oom\n"); return; }
+    ssize_t rd = pread(fd, buf, sz, 0);
+    if (rd <= 0) { free(buf); close(fd); snprintf(resp, cap, "PEERPOP none\n"); return; }
+    buf[rd] = 0;
+    char* nl = strchr(buf, '\n');
+    size_t msglen = nl ? (size_t)(nl - buf) : (size_t)rd;
+    if (msglen && buf[msglen - 1] == '\r') msglen--;
+    char msg[3600]; size_t cp = msglen > 3500 ? 3500 : msglen; memcpy(msg, buf, cp); msg[cp] = 0;
+    if (nl) {
+        size_t rest = (size_t)rd - (size_t)(nl - buf) - 1;
+        if (rest) { memmove(buf, nl + 1, rest); pwrite(fd, buf, rest, 0); }
+        if (ftruncate(fd, (off_t)rest) != 0) { /* best effort */ }
+    } else {
+        ftruncate(fd, 0); unlink(path);
+    }
+    free(buf); close(fd);
+    snprintf(resp, cap, "PEERPOP msg=%s\n", msg);
+}
+
+static void ggx_udp_dress(int pid, int cmd, const uint32_t* ids, int nid, int share, char* resp, size_t cap) {
+    uint64_t t0 = ggx_mono_ms();
+    int s = -1, stopped = 0;
+    unsigned char rbuf[2048];
+    char rh[4200];
+    rh[0] = 0;
+    ggx_udp_cap_t cp;
+    memset(&cp, 0, sizeof(cp));
+    s = ggx_udp_cap_open();
+    if (s < 0) { snprintf(resp, cap, "ERR udp-sniffer-open=%d\n", errno); return; }
+    if (g_sniffer_state < 0) { close(s); snprintf(resp, cap, "ERR udp-sniffer-denied\n"); return; }
+    /* Normal path: use the already-cached latest heartbeat; no 6~7 s wait. */
+    int rc = ggx_udp_find_flow(pid, &cp, g_sniffer_state == 1 ? 800 : 1500);
+    if (rc != 0) {
+        close(s);
+        if (rc == -2) snprintf(resp, cap, "ERR udp-no-room-socket\n");
+        else snprintf(resp, cap, "ERR udp-no-fresh-flow\n");
+        return;
+    }
+    if (kill(pid, SIGSTOP) != 0) { close(s); snprintf(resp, cap, "ERR udp-stop=%d\n", errno); return; }
+    stopped = 1;
+    usleep(15000);
+    ggx_udp_cap_t cp2;
+    if (ggx_udp_find_flow(pid, &cp2, 0) == 0) cp = cp2;
+    unsigned char frame[1024];
+    int flen = ggx_build_room_frame(&cp, cmd, ids, nid, share, ggx_epoch_ms(), frame, (int)sizeof(frame));
+    if (flen < 0) { kill(pid, SIGCONT); close(s); snprintf(resp, cap, "ERR udp-frame\n"); return; }
+    char err[160] = {0};
+    if (ggx_send_dup_udp(pid, cp.lport, cp.rip4, cp.rport, frame, flen, err, sizeof(err)) != 0) {
+        kill(pid, SIGCONT); close(s);
+        snprintf(resp, cap, "%s\n", err);
+        return;
+    }
+    uint64_t sentms = ggx_mono_ms() - t0;
+    usleep(8000);
+    if (stopped) { kill(pid, SIGCONT); stopped = 0; }
+    int rn = ggx_udp_wait_reply(s, cp.lport, cp.rport, cmd, rbuf, (int)sizeof(rbuf), 1500);
+    if (rn > 0) ggx_hex_encode(rbuf, rn, rh);
+    if (rn > 0)
+        snprintf(resp, cap, "UDP SENT=%d lport=%d rip=%s rport=%d cmd=%d ms=%llu reply=%s\n", flen, cp.lport, cp.rip, cp.rport, cmd, (unsigned long long)sentms, rh);
+    else
+        snprintf(resp, cap, "UDP SENT=%d lport=%d rip=%s rport=%d cmd=%d ms=%llu reply=-\n", flen, cp.lport, cp.rip, cp.rport, cmd, (unsigned long long)sentms);
+    close(s);
+}
+
 static void handle_cmd(const char* line, char* resp, size_t cap) {
     char a[256] = {0}, b[256] = {0}, s1[256] = {0}, s2[256] = {0};
     int pid = 0, n = 0;
@@ -1049,6 +1965,91 @@ static void handle_cmd(const char* line, char* resp, size_t cap) {
         free(buf);
         return;
     }
+    char rpc_hex[900] = {0};
+    if (sscanf(line, "RPC %d %899s", &pid, rpc_hex) == 2) {
+        ggx_rpc_send(pid, rpc_hex, resp, cap);
+        return;
+    }
+    if (strncmp(line, "NETLIST ", 8) == 0) {
+        char target[128] = {0};
+        if (sscanf(line, "NETLIST %127s", target) != 1) { snprintf(resp, cap, "ERR netlist-args\n"); return; }
+        pid = resolve_pid(target);
+        if (pid <= 0) { snprintf(resp, cap, "ERR netlist-pid\n"); return; }
+        ggx_netlist(pid, resp, cap);
+        return;
+    }
+    if (strncmp(line, "NETCAP ", 7) == 0) {
+        char target[128] = {0}; int timeout_ms = 0, maxn = 8;
+        int got = sscanf(line, "NETCAP %127s %d %d", target, &timeout_ms, &maxn);
+        if (got < 3) { snprintf(resp, cap, "ERR netcap-args\n"); return; }
+        pid = resolve_pid(target);
+        if (pid <= 0) { snprintf(resp, cap, "ERR netcap-pid\n"); return; }
+        ggx_netcap(pid, timeout_ms, maxn, resp, cap);
+        return;
+    }
+    if (strncmp(line, "NETSEND ", 8) == 0) {
+        char proto[8] = {0}, ip[64] = {0}, hex[900] = {0};
+        int lport = 0, rport = 0;
+        static unsigned char nbuf[4096];
+        char nerr[160] = {0};
+        uint64_t t0 = ggx_mono_ms();
+        if (sscanf(line, "NETSEND udp %d %d %63s %d %899s", &pid, &lport, ip, &rport, hex) == 5) {
+            int n = ggx_hex2buf(hex, nbuf, (int)sizeof(nbuf));
+            if (n <= 0) { snprintf(resp, cap, "ERR netsend-hex=%d\n", n); return; }
+            unsigned char rip4[4];
+            if (inet_pton(AF_INET, ip, rip4) != 1) { snprintf(resp, cap, "ERR netsend-ip\n"); return; }
+            if (ggx_send_dup_udp(pid, lport, rip4, rport, nbuf, n, nerr, sizeof(nerr)) != 0) {
+                snprintf(resp, cap, "%s\n", nerr); return;
+            }
+            snprintf(resp, cap, "NETSEND ok proto=udp sent=%d lport=%d rip=%s rport=%d ms=%llu\n", n, lport, ip, rport, (unsigned long long)(ggx_mono_ms() - t0));
+            return;
+        }
+        if (sscanf(line, "NETSEND tcp %d %d %899s", &pid, &lport, hex) == 3) {
+            int n = ggx_hex2buf(hex, nbuf, (int)sizeof(nbuf));
+            if (n <= 0) { snprintf(resp, cap, "ERR netsend-hex=%d\n", n); return; }
+            if (ggx_send_dup_tcp(pid, lport, nbuf, n, nerr, sizeof(nerr)) != 0) {
+                snprintf(resp, cap, "%s\n", nerr); return;
+            }
+            snprintf(resp, cap, "NETSEND ok proto=tcp sent=%d lport=%d ms=%llu\n", n, lport, (unsigned long long)(ggx_mono_ms() - t0));
+            return;
+        }
+        snprintf(resp, cap, "ERR netsend-args\n");
+        return;
+    }
+    if (strncmp(line, "PEERSEND ", 9) == 0) {
+        ggx_peer_send(line + 9, resp, cap);
+        return;
+    }
+    if (strcmp(line, "PEERPOP") == 0) {
+        ggx_peer_pop(resp, cap);
+        return;
+    }
+    if (strncmp(line, "UDPDRESS ", 9) == 0) {
+        char target[128] = {0}, mode[16] = {0}, list[700] = {0}, opt[16] = {0};
+        int got = sscanf(line, "UDPDRESS %127s %15s %699s %15s", target, mode, list, opt);
+        if (got < 3) { snprintf(resp, cap, "ERR udp-args\n"); return; }
+        pid = resolve_pid(target);
+        if (pid <= 0) { snprintf(resp, cap, "ERR udp-pid-not-found %s\n", target); return; }
+        int ucmd = strcmp(mode, "c44") == 0 ? 44 : (strcmp(mode, "c24") == 0 ? 24 : -1);
+        if (ucmd < 0) { snprintf(resp, cap, "ERR udp-mode\n"); return; }
+        uint32_t ids[128];
+        int nid = 0;
+        char* p = list;
+        while (*p) {
+            if (nid >= 128) { snprintf(resp, cap, "ERR udp-too-many-ids\n"); return; }
+            char* end = NULL;
+            unsigned long long v = strtoull(p, &end, 10);
+            if (end == p || v > 0xffffffffULL) { snprintf(resp, cap, "ERR udp-id\n"); return; }
+            ids[nid++] = (uint32_t)v;
+            p = end;
+            if (*p == ',') p++;
+            else if (*p) { snprintf(resp, cap, "ERR udp-id\n"); return; }
+        }
+        if (!nid || (ucmd == 24 && nid != 1)) { snprintf(resp, cap, "ERR udp-ids\n"); return; }
+        int share = opt[0] ? atoi(opt) : 1;
+        ggx_udp_dress(pid, ucmd, ids, nid, share != 0, resp, cap);
+        return;
+    }
     snprintf(resp, cap, "ERR cmd\n");
 }
 
@@ -1098,6 +2099,9 @@ int main(int argc, char** argv) {
         }
     }
     if (strcmp(role, "gg") != 0 && strcmp(role, "rlgg") != 0) role = "app";
+    snprintf(g_role, sizeof(g_role), "%s", role);
+    if (maildir && maildir[0]) snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", maildir);
+    else snprintf(g_cache_dir, sizeof(g_cache_dir), "/sdcard");
     const char* sfx = strcmp(role, "gg") == 0 ? "_gg" : (strcmp(role, "rlgg") == 0 ? "_rlgg" : "");
     if (maildir && maildir[0]) {
         snprintf(g_req, sizeof(g_req), "%s/.ggx_req%s", maildir, sfx);
@@ -1120,7 +2124,8 @@ int main(int argc, char** argv) {
     if (lf < 0) return 3;
     if (flock(lf, LOCK_EX | LOCK_NB) != 0) return 0;
     unlink(g_resp);
-    __android_log_print(ANDROID_LOG_INFO, TAG, "standalone helper started role=%s pid=%d exe=%s req=%s", role, getpid(), selfpath, g_req);
+    ggx_start_sniffer();
+    __android_log_print(ANDROID_LOG_INFO, TAG, "standalone helper started role=%s pid=%d exe=%s req=%s sniffer=%d", role, getpid(), selfpath, g_req, g_sniffer_state);
     mailbox_loop(NULL);
     return 0;
 }

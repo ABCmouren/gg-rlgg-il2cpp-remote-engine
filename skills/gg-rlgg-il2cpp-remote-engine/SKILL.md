@@ -287,7 +287,7 @@ All commands are single lines. `<pid>` decimal; hex args with `0x`; `ns` `-` mea
 
 ```bash
 # should print only final deliverables + clean gh_repo
-ls -lh GG_Bridge_v84_clean.apk RLGG_Bridge_v55_clean.apk GG_IL2CPP_RemoteEngine_Test.lua README_RemoteEngine_Clean.md GG_RLGG_RemoteEngine_Standalone.zip
+ls -lh GG_Bridge_v86_net.apk RLGG_Bridge_v57_net.apk GG_RLGG_Net.lua GG_RLGG_封包工具.lua GG_RLGG_服务器换装.lua
 # repo build reproducibility (outputs lib hash equal to APKs)
 python tools/build_native.py --ndk "$ANDROID_NDK_HOME"
 # device cleanliness after running the Lua once
@@ -296,3 +296,37 @@ adb shell su -c 'ls -la /sdcard | grep -E "ggx|il2cpp_engine" || echo SDCARD_CLE
 ```
 
 Expected in-app result: first INFO line shows `role=GG` or `role=RLGG` and private-cache mailbox; final lines show `RESULT: PASS | PASS=9 FAIL=0 SKIP=0` and `[INFO] 耗时ms ... TOTAL=...`.
+
+## 9. Network layer (v86_net / v57_net)
+
+### Files
+
+- `lua/GG_RLGG_Net.lua` — reusable Lua API (`ggnet.list/capture/sendUdp/sendTcp/roomDress/peerSend/peerPoll/decodeServerReply`) and global aliases `gg_net_*`. It tries to attach `gg.netList/netCapture/sendUdpPacket/sendTcpPacket/roomDress` if `gg` is writable.
+- `lua/GG_RLGG_封包工具.lua` — interactive tool; deploy as `/sdcard/net_tool.lua` or `/mnt/shared/MuMuShared/net_tool.lua`. Menu: read packets, NETLIST, send UDP, send TCP, peer send, peer pop.
+- `lua/GG_RLGG_服务器换装.lua` — standalone room-dress UI. Menu items 1/2 are **修改单件** (M3 C24) / **修改全套** (M3 C44); success alert is only `修改成功`.
+
+### Helper commands (same app-private-cache mailbox)
+
+- `NETLIST <package-or-pid>` → `NETLIST n=N item=<proto>,<lport>,<laddr>,<raddr>,<state>,<inode> ...`
+- `NETCAP <package-or-pid> <timeout_ms> <max>` → `NETCAP n=N ms=T item=<rel_ms>,<out|in>,<udp|tcp>,<sip>,<sport>,<dip>,<dport>,<len>,<hex> ...`
+  - `timeout_ms=0`: return latest matching payloads from the background ring immediately (measured `n=8 helper_ms=1`).
+  - `timeout_ms>0`: wait for new matching payloads until `max` (1..32) or timeout. Ring is 512 packets; each stored payload is capped at 1024 bytes.
+- `NETSEND udp <pid> <lport> <ip> <rport> <hex>` → `NETSEND ok proto=udp sent=N lport=... rip=... rport=... ms=...`
+- `NETSEND tcp <pid> <lport> <hex>` → writes raw bytes to the existing TCP stream and returns `NETSEND ok proto=tcp sent=N ...`.
+- `UDPDRESS <pid-or-package> c44|c24 <ids> [share]` → room dress via `ShareCloth=1`. For c44 `ids` is comma-separated ClothIds; for c24 exactly one. Response `UDP SENT=<bytes> lport=... rip=... rport=... cmd=... ms=... reply=<hex>`; `ms` is invocation-to-sendto (23–26 ms measured, excluding the 15 ms stop and up to 1.5 s reply wait).
+- `PEERSEND <text>` / `PEERPOP` → one-line cross-host messages. Sender writes the other host's app-private `cache/.ggx_peer_inbox`; receiver pops its own inbox. `PEERPOP` returns `PEERPOP msg=<text>` or `PEERPOP none`. Messages cannot contain newlines.
+
+### Implementation invariants
+
+- Background sniffer is started once in `main()` (`ggx_start_sniffer`); it uses `AF_PACKET/SOCK_RAW` to record IPv4 UDP/TCP payloads into `g_pkt_ring[512]` and M3 flow headers into `g_flows[32]` under separate pthread mutexes. If socket creation fails, `g_sniffer_state=-1` and `UDPDRESS` returns `ERR udp-sniffer-denied`.
+- `UDPDRESS` selects the newest flow whose lport is owned by the target and age ≤ 30 s. It stops the game (`SIGSTOP`), waits 15 ms for the sniffer to drain, re-reads the freshest flow, builds header from the template (sn+1, idx+1, timestamp + elapsed), sends through a `pidfd_getfd` clone of the game's UDP socket, sleeps 8 ms, `SIGCONT`s, then waits up to 1.5 s for inbound M3 C44/C24 or error cmd 4. If no cached flow exists it waits at most 800 ms → `ERR udp-no-fresh-flow`; no room socket → `ERR udp-no-room-socket`.
+- `NETSEND` and `NETCAP` do not stop the game. `NETSEND tcp` writes to a live byte stream; callers are responsible for stream framing/sequence correctness.
+- Only `arm64-v8a` and `armeabi-v7a` libggx.so are built and packaged; never add x86/x86_64 SOs.
+- Network layer does not write `/data/local/tmp` or `/sdcard` engine files. Peer messages live in app-private cache; scripts/Lua files live wherever the user puts them.
+
+### Verification evidence (MuMu Android 15, Houdini)
+
+- `NETCAP com.je.skgame 0 8` via GG Lua: `NETCAP n=8 helper_ms=1`, including UDP room traffic and TCP lobby traffic with payload hex.
+- Both installed helpers (GG/RLGG) with live `NETCAP ... 1000 3`: `n=3` in about 0.87 s.
+- `PEERSEND` from GG → `PEERPOP` on RLGG and reverse both returned the exact message.
+- Test account `168155566`: unowned suit ClothIds `3000561,3000562,3000563` accepted by server via M3 C44 ShareCloth=1, echoed by `MsgRoomSetClothes`; send measured 23–26 ms.

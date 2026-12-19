@@ -19,6 +19,11 @@
 - **GG / RLGG 同时可用**：独立 helper、邮箱、lock。
 - **RLGG 目标修正**：用 RLGG 专有 `app.getPID()` 识别 RLGG（不依赖 GG 也有的 `gg.getTargetInfo()`），默认显式目标 `com.je.skgame`，使用 `_rlgg` 邮箱。
 - **Lua 侧耗时统计**：输出 `[INFO] 耗时ms: PING=... FINDINST=... TOTAL=...`。
+- **网络层（v86_net / v57_net）**：helper 启动后台 AF_PACKET 线程，缓存最近 512 个 UDP/TCP 载荷与最近 32 条 M3 数据流心跳；`NETLIST`、`NETCAP`、`NETSEND`、`PEERSEND`、`PEERPOP`、`UDPDRESS` 全部可用。
+- **零等待发包**：`UDPDRESS` 复用最近一次场景心跳的 id/sn/idx，只暂停游戏约 23~26ms 写入 socket 后恢复，不等待下一次 6~7 秒心跳。
+- **服务器实体换装**：M3 C44 `ReqRoomSetClothes` / M3 C24 `ReqRoomDress` 带 `ShareCloth=1`，服务器广播 `MsgRoomSetClothes` / `MsgRoomDress`，同房间玩家可见。
+- **GG ↔ RLGG 互通**：`PEERSEND` / `PEERPOP` 使用双方 app 私有 cache 的 `.ggx_peer_inbox`，两个脚本可互相发送消息。
+- **只带 ARM SO**：构建与 APK 只含 `arm64-v8a` / `armeabi-v7a` 的 `libggx.so`，不加入 x86 / x86_64。
 
 ## 目录
 
@@ -26,6 +31,9 @@
 src/ggx_helper.c      root helper：进程扫描、类索引、FIELDS/SEARCH/FIELD/FINDINST/GETFIELD/SETFIELD
 src/ggx_launch.c      libggx.so：JNI_OnLoad 写 helper 到 app 私有 cache，su 直接执行
 lua/GG_IL2CPP_RemoteEngine_Test.lua   GG/RLGG 通用自测/使用脚本
+lua/GG_RLGG_Net.lua                  网络层函数库（读取/发送/服务器换装/互通）
+lua/GG_RLGG_封包工具.lua             NETCAP / NETSEND / PEER 的交互工具
+lua/GG_RLGG_服务器换装.lua           “修改单件 / 修改全套”纯 GG Lua 脚本
 tools/build_native.py 用 Android NDK 编译两个 ABI 的 helper 和内嵌 header
 tools/package_apk.py  替换/添加 libggx.so、zipalign、apksigner
 docs/BUILD.md         从 base APK 构建发布包的完整步骤（含 DEX 改动）
@@ -36,18 +44,22 @@ skills/gg-rlgg-il2cpp-remote-engine/SKILL.md  给后续 Agent 使用的完整 Sk
 
 ## 发布文件
 
-Releases 提供：
+当前 `v1.1.0` Release 提供：
 
-- `GG_Bridge_v84_clean.apk`
-- `RLGG_Bridge_v55_clean.apk`
+- `GG_Bridge_v86_net.apk`
+- `RLGG_Bridge_v57_net.apk`
+- `GG_RLGG_Net.lua`
+- `GG_RLGG_封包工具.lua`
+- `GG_RLGG_服务器换装.lua`
 - `GG_IL2CPP_RemoteEngine_Test.lua`
-- `GG_RLGG_RemoteEngine_Standalone.zip`
+
+旧 `v1.0.0` 的 `GG_Bridge_v84_clean.apk` / `RLGG_Bridge_v55_clean.apk` 保留在历史 Releases。
 
 APK 是覆盖安装包，签名证书固定；只新增 `libggx.so`，DEX 只在 Application 构造中加了 `System.loadLibrary("ggx")`（RLGG 另有原包的 libstub.so，字节未改）。未包含 base APK 本体，构建方法见 [docs/BUILD.md](docs/BUILD.md)。
 
 ## 使用
 
-1. 覆盖安装 `GG_Bridge_v84_clean.apk` 和/或 `RLGG_Bridge_v55_clean.apk`，首次打开允许 root。
+1. 覆盖安装 `GG_Bridge_v86_net.apk` 和/或 `RLGG_Bridge_v57_net.apk`，首次打开允许 root。
 2. 启动游戏。
 3. 把 `lua/GG_IL2CPP_RemoteEngine_Test.lua` 复制到手机 /sdcard/。
 4. GG：选中游戏进程 → 菜单 → 执行脚本 → 选该 Lua → 执行。
@@ -66,6 +78,16 @@ Lua 顶部 `CONFIG`：
 | `INSTANCE` | 指定实例地址；`nil` 自动 FINDINST |
 | `MAX_INST` | FINDINST 最多返回候选数，默认 24 |
 | `FIND_ALIGNED` | 默认 1：找到第一个页对齐候选就提前停止；0 = 扫满 MAX_INST |
+
+### 网络工具 / 数据包读取
+
+1. 把 `lua/GG_RLGG_Net.lua` 放到 `/sdcard/`，把 `lua/GG_RLGG_封包工具.lua` 放到 `/sdcard/net_tool.lua`（MuMu 共享目录为 `/mnt/shared/MuMuShared/`）。
+2. 在 GG/RLGG 中执行 `net_tool.lua`：
+   - **读取数据包**：`等待毫秒=0` 立即取后台环形缓存中的最近包（实测 `NETCAP n=8 helper_ms=1`）；`>0` 等新包，集满 max 或超时返回。
+   - **查看目标 socket 列表**：显示 UDP/TCP 的 lport、raddr、state、inode。
+   - **发送任意 UDP/TCP 包**：将 hex 原样写入复用游戏 socket 的载荷。
+   - **给另一个脚本发消息 / 读取另一个脚本发来的消息**：GG 与 RLGG 各运行同一工具即可互通。
+3. 其它 Lua 可 `local ggnet = dofile("/sdcard/GG_RLGG_Net.lua")`，使用 `ggnet.capture/sendUdp/sendTcp/list/roomDress/peerSend/peerPoll`。
 
 ## 引擎命令 / 函数 API（完整）
 
@@ -246,6 +268,75 @@ local old = rpc(string.format("GETFIELD %d %s %s lastPing", pid, inst, klass), 1
 
 `ERR:pid-not-found <arg>`、`ERR:bad-pid`、`ERR:open-mem errno=N`、`ERR:maps-or-index errno=N`、`ERR field-not-found`、`ERR unsupported-type kind=N`、`ERR read-range`、`ERR write-range`、`ERR read`、`ERR write`、`ERR maps`、`ERR max`、`ERR cmd`。
 
+## 网络层命令 / 函数 API（v86_net / v57_net）
+
+helper 启动后创建后台 AF_PACKET 线程，持续记录目标 socket 的 IPv4 UDP/TCP 载荷（环形缓存 512 包，单个最多 1024 字节），并保持最近 32 条 `M3` 数据流心跳头。以下命令仍使用同一个 app 私有 cache 单行邮箱。
+
+### 1. `NETLIST <package-or-pid>`
+
+列出目标进程的 UDP/TCP socket：
+
+```text
+NETLIST n=3 item=udp,35249,0.0.0.0:35249,0.0.0.0:0,07,53913 item=tcp,46652,192.168.1.3:46652,101.132.224.118:8090,01,49226
+```
+
+字段：`proto,lport,laddr,raddr,state,inode`。未 connect 的房间 UDP socket 的 `raddr` 为 `0.0.0.0:0`，当前对端以 `NETCAP` 抓到的包为准。
+
+### 2. `NETCAP <package-or-pid> <timeout_ms> <max>`
+
+读取目标 socket 的 UDP/TCP 载荷。`timeout_ms=0` 时立即返回环形缓存里最近 `max` 个匹配包；`timeout_ms>0` 时等待新包，达到 `max` 或超时后返回。`max` 范围 1..32。
+
+```text
+NETCAP n=8 ms=1 item=0,out,udp,192.168.1.3,39321,117.185.228.117,8134,6,00073cdc1f00 ...
+```
+
+每个 item 字段：`相对毫秒,out|in,udp|tcp,源IP,源端口,目的IP,目的端口,载荷长度,载荷hex`。载荷最多返回前 1024 字节。
+
+### 3. `NETSEND udp <pid> <lport> <ip> <rport> <hex>`
+
+通过 `pidfd_getfd` 复用目标进程 `lport` 对应的 UDP socket，立刻 `sendto` 给定载荷并返回 `NETSEND ok proto=udp sent=N ... ms=N`。
+
+### 4. `NETSEND tcp <pid> <lport> <hex>`
+
+复用目标进程的已有 TCP 连接，直接将 hex 字节写入该 TCP 流；返回 `NETSEND ok proto=tcp sent=N lport=N ms=N`。字节流状态由调用方维护。
+
+### 5. `UDPDRESS <pid-or-package> c44|c24 <ids> [share]`
+
+服务器场景换装：
+
+- `c44`：`ReqRoomSetClothes`，tag1 为逗号分隔的 ClothIds，tag4 SomatoType=1，tag5 ShareCloth=1。
+- `c24`：`ReqRoomDress`，TypeId=1，ObjId 为唯一一个 ClothId，SomatoId=1，ShareCloth=1。
+- `share` 省略时默认 1。
+
+helper 从后台缓存取最近一次 M3 场景数据心跳（id/sn/idx），短暂 `SIGSTOP` 游戏后复用同一个 UDP socket 发帧、恢复游戏，再等服务器 `M3 C44/C24` 广播（或 `cmd=4` 错误包）。
+
+```text
+UDP SENT=36 lport=35249 rip=117.185.228.117 rport=8110 cmd=44 ms=23 reply=<hex>
+```
+
+`ms` 是从命令开始到 `sendto` 完成的耗时（实测 23~26ms，不包含 15ms 的短暂停与之后最多 1.5s 的回包等待）。如果缓存中没有新的心跳，最多等 800ms 后返回 `ERR udp-no-fresh-flow`。
+
+### 6. `PEERSEND <message>` / `PEERPOP`
+
+- `PEERSEND`：把一行文本追加到另一宿主（GG ↔ RLGG）app 私有 cache 的 `.ggx_peer_inbox`。
+- `PEERPOP`：取出自己 inbox 的第一条消息；返回 `PEERPOP msg=<文本>`，无消息返回 `PEERPOP none`。
+- 消息不能含换行；一次一条。
+
+### 7. Lua 函数库
+
+`lua/GG_RLGG_Net.lua` 返回 `ggnet` 表，并注册全局别名：
+
+- `ggnet.list(target[, timeout_ms])` → socket 数组
+- `ggnet.capture(target, timeout_ms, max)` → 包数组 + `{n, ms, raw}`
+- `ggnet.sendUdp(target, lport, ip, rport, hex)` → `true, {sent, ms}`
+- `ggnet.sendTcp(target, lport, hex)` → `true, {sent, ms}`
+- `ggnet.roomDress(target, "c44"|"c24", ids, share)` → helper 原始回包
+- `ggnet.peerSend(message)` / `ggnet.peerPoll([timeout_ms])`
+- `ggnet.decodeServerReply(hex)` → 解析 14 字节服务器头 + protobuf 的 player/ids/somato/share/cmd
+- 全局别名：`gg_net_list`、`gg_net_capture`、`gg_net_send_udp`、`gg_net_send_tcp`、`gg_net_room_dress`；若宿主 `gg` 表可写，还会尝试挂 `gg.netList` / `gg.netCapture` / `gg.sendUdpPacket` / `gg.sendTcpPacket` / `gg.roomDress`。
+
+`lua/GG_RLGG_服务器换装.lua` 是封装好的交互脚本：菜单为“修改单件 / 修改全套”，成功只显示“修改成功”。
+
 ## 性能记录（MuMu Android 15 / x86_64 Houdini，pid=1980）
 
 - 旧 v83/v54、旧脚本：`TOTAL=1580ms`（PING 280、FIELDS 60、FINDINST 910）。
@@ -253,6 +344,7 @@ local old = rpc(string.format("GETFIELD %d %s %s lastPing", pid, inst, klass), 1
 - RLGG v55 + 最终 Lua（首次，RLGG 选中进程仍为 com.tprmc.l）：`TOTAL=580ms`；PING=170, FIELDS=60, FINDINST=250。
 - 真机 GG v83（用户提供）：`idx=21578 build_ms=255.50 looks=33741 lvl=0 regions=16 mb=200.0`，完整脚本 `PASS=9`。
 - 真机 GG v84（用户提供，历史日志）：`pid=2248 idx=21514 build_ms=321.86 lvl=0 regions=15 mb=200.0`，`PASS=9`。
+- 网络层（MuMu Android 15 / Houdini）：`NETCAP` 立即读 8 包 `helper_ms=1`；`UDPDRESS` 写入 socket `ms=23~26`；GG/RLGG 两个 helper 实时读取 3 包约 0.87s（1000ms 等待窗）；测试号 `168155566` 的未拥有整套 `3000561/3000562/3000563` 被服务器接受并原样广播。
 
 > 真机 v84 日志中 PING=0 / READ=1000 是旧脚本用 `/proc/uptime` 计时在真机权限下回退到秒级所致，不影响 PASS；后续 Lua 已改用 LuaJ 的 `os.clock()` 毫秒时钟（不再依赖 `/proc/uptime`），并保留自适应轮询与耗时统计。
 
