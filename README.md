@@ -64,21 +64,184 @@ Lua 顶部 `CONFIG`：
 | `MAX_INST` | FINDINST 最多返回候选数，默认 24 |
 | `FIND_ALIGNED` | 默认 1：找到第一个页对齐候选就提前停止；0 = 扫满 MAX_INST |
 
-## 引擎协议（摘要）
+## 引擎命令 / 函数 API（完整）
 
-Lua 通过私有 cache 文件邮箱发送行命令，helper 返回单行结果：
+helper 是一个按行处理命令的 root 进程，Lua 脚本的 `rpc()` 通过 app 私有 cache 里的请求/响应文件调用它：
 
-| 命令 | 返回 |
+- GG：请求 `/data/user/0/com.tprmc.l/cache/.ggx_req_gg`，响应 `.../.ggx_resp_gg`
+- RLGG：请求 `/data/user/0/com.eec6e1e69aeee6f6/cache/.ggx_req_rlgg`，响应 `.../.ggx_resp_rlgg`
+- 写法：往请求文件写一行命令并换行，等待响应文件出现一行结果；一次只发一条。
+
+通用约定：
+
+- 参数中的 `pid` 是十进制进程号；`klass`、`obj`、`desc`、`addr` 都是 `0x` 开头的十六进制。
+- `ns` 写 `-` 表示不限定命名空间。
+- 失败返回 `ERR:...`（见每项说明）；成功返回单行文本。
+
+### 1. `PING <package-or-pid>`
+
+作用：解析目标进程、打开 `/proc/<pid>/mem` 与 maps、建立或复用类索引。`package-or-pid` 可为包名（如 `com.je.skgame`）或十进制 pid。第一次调用会做扫描；后续复用索引。
+
+返回字段：
+
+```text
+PONG pid=1980 resolved=1 ver=3 idx=20435 build_ms=186.94 maps_ms=43.97 scan_ms=142.97 looks=20588 su=0 partial=1 mask=0x0 lvl=0 regions=80 mb=89.2 generic=1
+```
+
+| 字段 | 含义 |
 | --- | --- |
-| `PING <pkg-or-pid>` | `PONG pid=.. idx=.. build_ms=.. lvl=.. regions=.. mb=.. generic=..` |
-| `CLASS <pid> <ns-or--> <name>` | `KLASS 0x...` |
-| `FIELDS <pid> <klass>` | `FIELDS <count> [{name,offset,desc,type},...]` |
-| `SEARCH <pid> <klass> <substr>` | `SEARCH <count> [...]` |
-| `FIELD <pid> <klass> <name>` | `FIELD 0x<desc> <offset>` |
-| `FINDINST <pid> <klass> <max> [aligned_goal]` | `INST <n> 0x... ... ms=.. mb=.. regions=..` |
-| `READ <pid> <addr> <len>` | `READ <hex>` |
-| `GETFIELD <pid> <obj> <klass> <name>` | `VALUE <type> <value> size=.. offset=.. addr=..` |
-| `SETFIELD <pid> <obj> <klass> <name> <value>` | `OK wrote=<n> readback=<value> addr=...` |
+| `pid` | 解析到的进程号 |
+| `idx` | 当前类索引中已验证的 Il2CppClass 数量 |
+| `build_ms/maps_ms/scan_ms` | 索引总耗时 / 读 maps 耗时 / 扫描耗时 |
+| `looks` | 校验过的候选类指针次数 |
+| `lvl` | 最终扫描级别：0 快速分配器；1 全分配器；2 通用匿名映射 |
+| `regions` | 本次实际参与索引扫描的映射数 |
+| `mb` | 扫描映射总 MB |
+| `generic` | 是否存在通用匿名区候选（0/1） |
+| `partial` | 0 = 已扫完当前可覆盖的映射；1 = 仍是快速索引（后续可按需升级） |
+
+自动升级：`idx<256` 时，PING 会在同一次调用内按需从 level 0 升到 level 1（全分配器）→ level 2（通用匿名 rw 私有映射）；CLASS 未命中时也会升级。失败：`ERR:pid-not-found <arg>`、`ERR:bad-pid`、`ERR:open-mem errno=N`、`ERR:maps-or-index errno=N`。
+
+### 2. `CLASS <pid> <ns-or--> <class-name>`
+
+按类名查 `Il2CppClass`。`class-name` 是不带命名空间的短名；带命名空间时把完整前缀放在 `ns`。`ns=-` 时只匹配短名。
+
+```text
+> CLASS 1980 - SceneSystem
+< KLASS 0x731824b662b0
+```
+
+找不到返回 `NONE`。
+
+### 3. `FIELDS <pid> <klass>`
+
+枚举实例字段（FieldInfo 32 字节：name、type、klass、offset）。返回 JSON 数组，`desc` 是 FieldInfo 描述地址（可用来进一步分析），一般用 FIELD 按名查即可。
+
+```text
+> FIELDS 1980 0x731824b662b0
+< FIELDS 263 [{"name":"UseMotifyType","offset":16,"desc":"0x731825f11918","type":"bool"}, ...]
+```
+
+只包含实例字段，不包含 static 字段，也不包含方法。
+
+### 4. `SEARCH <pid> <klass> <name-substring>`
+
+字段名子串搜索（区分大小写），用于只知道字段名一部分时。返回匹配的字段列表，格式同 FIELDS：
+
+```text
+> SEARCH 1980 0x731824b662b0 lastPing
+< SEARCH 1 [{"name":"lastPing","offset":40,"desc":"0x731825f11978","type":"int"}]
+```
+
+### 5. `FIELD <pid> <klass> <field-name>`
+
+精确字段名 → 描述地址 + 偏移；找不到返回 `NONE`。
+
+```text
+> FIELD 1980 0x731824b662b0 lastPing
+< FIELD 0x731825f11978 40
+```
+
+### 6. `FINDINST <pid> <klass> <max> [aligned_goal]`
+
+在目标进程的 **private、rw、非执行、匿名** 映射里搜索 qword == `klass` 的位置，即对象头指向该类的实例。`max` 范围 1–256；可选 `aligned_goal` 范围 0–8：
+
+- 省略或 0：扫完候选映射，最多返回 `max` 个，按地址升序。
+- 1–8：发现 N 个页对齐（`addr & 0xfff == 0`）候选后提前停止；返回数量可能少于 `max`，仍按地址升序。静态单例通常在页首，最终 Lua 默认把 `aligned_goal` 设为 1 以加速。
+
+```text
+> FINDINST 1980 0x731824b662b0 24 1
+< INST 1 0x7318c4647000 ms=250.4 mb=1032.1 regions=314
+```
+
+响应尾部 `ms` 为扫描耗时、`mb` 为实际读取 MB、`regions` 为读取映射数。扫描线程数在 4–8 之间（按 CPU 数）；只扫描独立私有匿名映射，跳过共享 JIT/ashmem/APK/执行/Houdini/dalvik。错误：`ERR max`、`ERR maps`。
+
+### 7. `READ <pid> <addr> <len>`
+
+从目标地址读原始字节并返回十六进制；`len` 为 1–32768。用于验证对象头 qword 是否等于 `klass`。
+
+```text
+> READ 1980 0x7318c4647000 8
+< READ b062b62418730000
+```
+
+越界/未映射返回 `ERR read-range`，读取失败 `ERR read`。
+
+### 8. `GETFIELD <pid> <obj> <klass> <field-name>`
+
+按实例地址 + 类 + 字段名读取一个标量或指针字段。
+
+```text
+> GETFIELD 1980 0x7318c4647000 0x731824b662b0 lastPing
+< VALUE int 16 size=4 offset=40 addr=0x7318c4647028
+```
+
+响应格式：`VALUE <type> <value> size=<字节数> offset=<字段偏移> addr=<实际地址>`。支持的类型：
+
+| IL2CPP kind | 读出格式 | 大小 |
+| --- | --- | --- |
+| bool | `true`/`false` | 1 |
+| char / short / ushort | 无符号十进制 | 2 |
+| sbyte / byte | 有符号/原始十进制 | 1 |
+| int / uint | 十进制 | 4 |
+| long / ulong | 十进制 | 8 |
+| float / double | 十进制浮点 | 4 / 8 |
+| string / ptr / class / array / genericinst / object / szarray 等引用类型 | `0x...` 指针值（不自动解引用字符串/对象） | 8 |
+
+`inline valuetype`（kind=17）不支持，返回 `ERR unsupported-type kind=17`；未映射/越界返回 `ERR read-range`；字段不存在返回 `ERR:field-not-found`。
+
+### 9. `SETFIELD <pid> <obj> <klass> <field-name> <value>`
+
+写入字段并返回写入字节数与回读值。不会自动保存/恢复旧值，调用方应先读旧值，测试或修改完成后自行写回。
+
+```text
+> SETFIELD 1980 0x7318c4647000 0x731824b662b0 lastPing 424242
+< OK wrote=4 readback=424242 addr=0x7318c4647028
+> SETFIELD 1980 0x7318c4647000 0x731824b662b0 lastPing 16
+< OK wrote=4 readback=16 addr=0x7318c4647028
+```
+
+`value` 解析规则：整数/浮点用十进制（也接受 `strtoll` 的 0x 前缀）；bool 用 `1/0/true/false`；指针/引用类字段按十六进制解析（`0x...` 或纯 hex 字符串）。写入前会做 `range_ok` 映射与可写权限检查；失败：`ERR field-not-found`、`ERR unsupported-type kind=N`、`ERR write-range`、`ERR write`、`ERR read`。
+
+### 10. Lua 配置 / 脚本函数
+
+`GG_IL2CPP_RemoteEngine_Test.lua` 中：
+
+| 名称 | 用法 |
+| --- | --- |
+| `CONFIG.PACKAGE` | 默认 `"com.je.skgame"`；设 `nil` 才使用 GG/RLGG 当前选择进程 |
+| `CONFIG.CLASS_NAME` | 类名，可带命名空间，如 `"Qqpd.Modules.Scene.BaseActor"` |
+| `CONFIG.FIELD_NAME` | 字段名；`""` 只测类/字段表 |
+| `CONFIG.WRITE_VALUE` | 整数写入值；`""` 不写 |
+| `CONFIG.INSTANCE` | 指定实例地址 `0x...`；`nil` 自动 FINDINST |
+| `CONFIG.MAX_INST` | FINDINST 最大候选数，默认 24 |
+| `CONFIG.FIND_ALIGNED` | 默认 1：找到 1 个页对齐候选即停；0 = 扫满 MAX_INST |
+| `rpc(cmd, timeout_ms)` | 发送一行命令并等待响应，脚本内部函数；可在自己的 Lua 脚本中复用（需按 role 设置上面的 cache 请求/响应路径） |
+| `finish()` | 将输出通过 `gg.alert` 显示并结束；不写日志文件 |
+
+接入其它游戏的完整步骤：
+
+1. 改 `CONFIG.PACKAGE` 为目标包名；用 `CLASS_NAME`、`FIELD_NAME` 指定目标；
+2. 要写值就设置 `WRITE_VALUE`（整数），只读保持 `""`；
+3. 直接运行脚本。脚本依次执行 PING → CLASS → FIELDS → SEARCH → FIELD → FINDINST → READ/GETFIELD → SETFIELD → GETFIELD。
+4. 若目标类不在 level 0 索引，CLASS 会自动升级 level 1/2；如果仍 `NONE`，查看 PONG 的 `lvl/regions/mb/generic` 并确认类名与 Unity 版本布局。
+
+最小 Lua 调用示例（假设已复用脚本里的 `rpc` 与路径常量）：
+
+```lua
+local pong = rpc("PING com.je.skgame", 120000)
+local pid = tonumber(pong:match("pid=(%d+)"))
+local kl  = rpc(string.format("CLASS %d - SceneSystem", pid), 20000)
+local klass = kl:match("0x%x+")
+local inr = rpc(string.format("FINDINST %d %s 24 1", pid, klass), 60000)
+local inst = inr:match("0x%x+")
+local old = rpc(string.format("GETFIELD %d %s %s lastPing", pid, inst, klass), 12000)
+--- 从 old 的 VALUE 行取值；修改请保存旧值，再用 SETFIELD 写回
+```
+
+### 11. 错误值汇总
+
+`ERR:pid-not-found <arg>`、`ERR:bad-pid`、`ERR:open-mem errno=N`、`ERR:maps-or-index errno=N`、`ERR:field-not-found`、`ERR unsupported-type kind=N`、`ERR read-range`、`ERR write-range`、`ERR read`、`ERR write`、`ERR maps`、`ERR max`、`ERR cmd`。
 
 ## 性能记录（MuMu Android 15 / x86_64 Houdini，pid=1980）
 
