@@ -1,0 +1,17 @@
+[INFO] package=com.je.skgame role=RLGG mailbox=/data/user/0/com.eec6e1e69aeee6f6/cache/.ggx_resp_rlgg
+[INFO] raw PING: PONG pid=1980 resolved=1 ver=3 idx=20435 build_ms=152.42 maps_ms=51.39 scan_ms=101.03 looks=20588 su=0 partial=1 mask=0x0 lvl=0 regions=82 mb=108.9 generic=1
+[PASS] PING/类索引 | pid=1980 resolved=1 ver=3 idx=20435 build_ms=152.42
+[PASS] CLASS 定位 | class=SceneSystem raw=KLASS 0x731824b662b0
+[PASS] FIELDS 枚举 | count=263
+[PASS] SEARCH 字段名 | matches=1
+[PASS] FIELD 定位 | field=lastPing offset=40
+[PASS] FINDINST 扫描候选 | count=1
+[PASS] 实例对象读取 | inst=0x7318c4647000 type=int value=16 offset=40 addr=0x7318c4647028
+[INFO] 候选=1 检查=1 可读=1（qword==klass，页首优先）
+[INFO] 原值: type=int value=16 size=4 offset=40 addr=0x7318c4647028
+[PASS] SETFIELD 写入并回读 | 16 -> 424242 read=424242 raw=OK wrote=4 readback=424242 addr=0x7318c4647028
+[PASS] GETFIELD 恢复原值 | 16 -> 424242 -> 16 (cmd=OK wrote=4 readback=16 addr=0x7318c4647028 read=16)
+
+RESULT: PASS | PASS=9 FAIL=0 SKIP=0
+日志：/data/user/0/com.eec6e1e69aeee6f6/cache/il2cpp_engine_remote_result.txt
+[INFO] 耗时ms: PING=170 CLASS=0 FIELDS=60 SEARCH=20 FIELD=10 FINDINST=250 READ=0 GETFIELD=0 SETFIELD=10 GETFIELD=10 SETFIELD=10 GETFIELD=10 TOTAL=580
