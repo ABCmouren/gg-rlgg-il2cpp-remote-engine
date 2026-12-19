@@ -34,6 +34,10 @@ local out, pass, fail, skip = {}, 0, 0, 0
 local timings = {}
 
 local function uptime_sec()
+  -- LuaJ 的 os.clock() 在 GG/RLGG 里取 System.currentTimeMillis()，毫秒精度且真机可读；
+  -- 不依赖 /proc/uptime（部分真机上会被 SELinux 回退成秒级甚至读不到）。
+  local ok, c = pcall(os.clock)
+  if ok and type(c) == "number" then return c end
   local f = io.open("/proc/uptime", "r")
   if not f then return os.time() end
   local line = f:read("*l"); f:close()
