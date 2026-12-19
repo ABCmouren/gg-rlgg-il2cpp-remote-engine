@@ -29,9 +29,6 @@ lua/GG_IL2CPP_RemoteEngine_Test.lua   GG/RLGG 通用自测/使用脚本
 tools/build_native.py 用 Android NDK 编译两个 ABI 的 helper 和内嵌 header
 tools/package_apk.py  替换/添加 libggx.so、zipalign、apksigner
 docs/BUILD.md         从 base APK 构建发布包的完整步骤（含 DEX 改动）
-docs/real_phone_GG_v83_pass.txt      真机 PASS 日志
-docs/test_GG_v84_mumu.txt            本机 MuMu GG v84 实测
-docs/test_RLGG_v55_mumu.txt          本机 MuMu RLGG v55 实测
 ```
 
 ## 发布文件
