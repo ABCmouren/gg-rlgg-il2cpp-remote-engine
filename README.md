@@ -91,7 +91,7 @@ Lua 通过私有 cache 文件邮箱发送行命令，helper 返回单行结果�
 - 真机 GG v83（用户提供）：`idx=21578 build_ms=255.50 looks=33741 lvl=0 regions=16 mb=200.0`，完整脚本 `PASS=9`。
 - 真机 GG v84（用户提供，历史日志）：`pid=2248 idx=21514 build_ms=321.86 lvl=0 regions=15 mb=200.0`，`PASS=9`。
 
-> 真机 v84 日志中 PING=0 / READ=1000 是旧脚本用 `/proc/uptime` 计时在真机权限下回退到秒级所致，不影响 PASS；后续 Lua 已改为自适应轮询并保留耗时统计，时间单位以服务器 PING/FINDINST 响应里的 ms 为准可交叉验证。
+> 真机 v84 日志中 PING=0 / READ=1000 是旧脚本用 `/proc/uptime` 计时在真机权限下回退到秒级所致，不影响 PASS；后续 Lua 已改用 LuaJ 的 `os.clock()` 毫秒时钟（不再依赖 `/proc/uptime`），并保留自适应轮询与耗时统计。
 
 ## 安全与边界
 
