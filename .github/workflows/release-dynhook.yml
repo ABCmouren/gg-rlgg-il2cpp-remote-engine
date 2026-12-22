@@ -1,11 +1,51 @@
 name: Build generic dynhook release assets
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: v1.2.0
     steps:
       - uses: actions/checkout@v4
-      - run: echo hello
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install NDK r29
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK=$SDK"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" > /tmp/ndk-install.log 2>&1 || true
+          NDK="$SDK/ndk/29.0.14206865"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+      - name: Build ARM64 hook and APKs
+        env:
+          RLGG_KEYSTORE_B64: aGVsbG8=
+          GG_KEYSTORE_B64: aGVsbG8=
+        run: |
+          set -eux
+          python native/build_gghook.py --ndk "$ANDROID_NDK_HOME"
+          python tools/build_native.py --ndk "$ANDROID_NDK_HOME"
+          mkdir -p keys out
+          printf '%s' "$RLGG_KEYSTORE_B64" | base64 -d > keys/rlgg.keystore
+          printf '%s' "$GG_KEYSTORE_B64" | base64 -d > keys/gg.keystore
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          ZIPALIGN="$(find "$SDK/build-tools" -name zipalign -type f | sort -V | tail -1)"
+          APKSIGNER="$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          python tools/package_apk.py --base release/v1.1.0/RLGG_Bridge_v57_net.apk --libs dist/lib --out out/RLGG_Bridge_v60_dynhook.apk --keystore keys/rlgg.keystore --ks-alias rlggbridge --ks-pass pass:android --key-pass pass:android --zipalign "$ZIPALIGN" --apksigner "$APKSIGNER"
+          python tools/package_apk.py --base release/v1.1.0/GG_Bridge_v86_net.apk --libs dist/lib --out out/GG_Bridge_v89_dynhook.apk --keystore keys/gg.keystore --ks-alias ggbridge --ks-pass pass:android --key-pass pass:android --zipalign "$ZIPALIGN" --apksigner "$APKSIGNER"
+          sha256sum out/*.apk native/dist/libgghook_agent.so build/ggx_helper_a64 dist/lib/arm64-v8a/libggx.so > out/SHA256SUMS_v1.2.0.txt
+          cat out/SHA256SUMS_v1.2.0.txt
+      - name: Attach assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          gh release upload "$RELEASE_TAG" out/RLGG_Bridge_v60_dynhook.apk out/GG_Bridge_v89_dynhook.apk out/SHA256SUMS_v1.2.0.txt --clobber --repo "$GITHUB_REPOSITORY"
