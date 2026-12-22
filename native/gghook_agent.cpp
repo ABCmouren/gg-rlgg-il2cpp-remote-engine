@@ -287,12 +287,12 @@ static void handle_cmd(char *line) {
     for (int i = 0; i < MAX_HOOKS; ++i) if (g_hooks[i].used.load(std::memory_order_acquire)) used++;
     snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-4 hooks=%d events=%llu calls=%llu arming=shadowhook-upstream-2.0.1\n", getpid(), used,
              (unsigned long long)g_event_seq.load(), (unsigned long long)g_hook_calls.load());
+  } else if (sscanf(line, "INTERCEPT_SYM %159s %159s %159s", a, b, c) == 3) {
+    install_intercept(nullptr, c, 1, a, b, resp, RESP_CAP);
   } else if (sscanf(line, "INTERCEPT %159s %159s", a, b) == 2) {
     unsigned long long addr = strtoull(a, 0, 16);
     if (addr < 0x1000) snprintf(resp, RESP_CAP, "ERR bad-address\n");
     else install_intercept((void *)(uintptr_t)addr, b, 0, nullptr, nullptr, resp, RESP_CAP);
-  } else if (sscanf(line, "INTERCEPT_SYM %159s %159s %159s", a, b, c) == 3) {
-    install_intercept(nullptr, c, 1, a, b, resp, RESP_CAP);
   } else if (sscanf(line, "PROXY_ADDR %159s %159s", a, b) == 2) {
     unsigned long long addr = strtoull(a, 0, 16);
     if (addr < 0x1000) snprintf(resp, RESP_CAP, "ERR bad-address\n");

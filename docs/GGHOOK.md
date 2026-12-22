@@ -1,5 +1,14 @@
 # GGHook：GG / RLGG 通用 ARM64 动态 Hook 内核
 
+> 函数级使用教程（两层命令、CLI/Lua 示例、返回格式、事件、ABI、卸载与排错）：见 `skills/gg-rlgg-il2cpp-remote-engine/SKILL.md` 第 9 节。
+
+## v1.2.1 修复
+
+- v1.2.0 的 GG、RLGG 包共用同一份分发代码：`INTERCEPT_SYM` 被前面的 `INTERCEPT %s %s` 分支截获，返回 `ERR bad-address`。
+- v1.2.1 将 `INTERCEPT_SYM` 的完整匹配移到地址式 `INTERCEPT` 之前；`PROXY_SYM`、`PROXY_ADDR`、`INTERCEPT <addr>`、`SELFTEST`、`SELFTEST_PROXY` 等不变。
+- 修复后分别覆盖安装 RLGG v61 / GG v90，并在 MuMu Houdini ARM64 guest 的 `com.je.skgame` 全新进程上独立注入：两边 `SELFTEST`/`SELFTEST_PROXY` 均为 `result=42 calls=1`，四种安装路径均成功，`getpid` proxy 返回值分别等于目标 PID 28269 / 29428（事件 `r0=6e6d` / `r0=72f4`），`CLEAR`/`UNHOOK` 后 `hooks=0`。
+- 注意：`PONG` 的 `version=generic-4` 字符串未变，不能仅靠该字段区分 v1.2.0 与 v1.2.1；请按发布版本或实测 `INTERCEPT_SYM` 判断。
+
 ## 定位
 
 `libgghook_agent.so` 是纯 ARM64 的通用动态 Hook 运行时，不包含任何游戏业务监听逻辑。它只做四类通用能力：
