@@ -27,8 +27,8 @@ jobs:
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
       - name: Build ARM64 hook and APKs
         env:
-          RLGG_KEYSTORE_B64: aGVsbG8=
-          GG_KEYSTORE_B64: aGVsbG8=
+          RLGG_KEYSTORE_B64: ${{ secrets.RLGG_KEYSTORE_B64 }}
+          GG_KEYSTORE_B64: ${{ secrets.GG_KEYSTORE_B64 }}
         run: |
           set -eux
           python native/build_gghook.py --ndk "$ANDROID_NDK_HOME"
