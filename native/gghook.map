@@ -1,0 +1,4 @@
+GGHOOK_GENERIC_1.0 {
+  global: gghook_agent_ping; gghook_selftest_fn; gghook_selftest_proxy_fn; shadowhook_*;
+  local: *;
+};

@@ -41,6 +41,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ndk", default=os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT"),
                     help="Android NDK root (or set ANDROID_NDK_HOME)")
+    ap.add_argument("--gghook-agent", default=str(ROOT / "native" / "dist" / "libgghook_agent.so"),
+                    help="ARM64 GGHook agent .so embedded into the ARM64 helper")
     args = ap.parse_args()
     if not args.ndk:
         ap.error("--ndk or ANDROID_NDK_HOME/ANDROID_NDK_ROOT is required")
@@ -53,11 +55,29 @@ def main():
     helper_src = src / "ggx_helper.c"
     launch_src = src / "ggx_launch.c"
 
+    # Embed the single ARM64 GGHook agent into the ARM64 helper (pure ARM64; no x86 stub).
+    agent_path = Path(args.gghook_agent)
+    if not agent_path.exists():
+        raise SystemExit(f"missing ARM64 GGHook agent: {agent_path}")
+    agent_bytes = agent_path.read_bytes()
+    if agent_bytes[:4] != b"\x7fELF" or int.from_bytes(agent_bytes[18:20], "little") != 183:
+        raise SystemExit(f"GGHook agent is not AArch64 ELF: {agent_path}")
+    hp = build / "gghook_agent_bin.h"
+    with hp.open("w", newline="\n") as f:
+        f.write("#ifndef GGHOOK_AGENT_BIN_H\n#define GGHOOK_AGENT_BIN_H\n")
+        f.write("static const unsigned char g_gghook_agent_elf[] = {" + ",".join(map(str, agent_bytes)) + "};\n")
+        f.write(f"static const unsigned int g_gghook_agent_elf_len = {len(agent_bytes)};\n#endif\n")
+    print(f"embedded ARM64 agent {len(agent_bytes)} bytes")
+
     helpers = {}
     for abi, triple in ABIS.items():
         cc = compiler(ndk, triple)
         out = build / ("ggx_helper_a64" if abi == "arm64-v8a" else "ggx_helper_v7")
-        run([cc, "-O2", "-fPIE", "-pie", helper_src, "-llog", "-o", out])
+        hcmd = [cc, "-O2", "-fPIE", "-pie"]
+        if abi == "arm64-v8a":
+            hcmd += ["-DGGX_HAVE_GGHOOK=1", "-I", build]
+        hcmd += [helper_src, "-llog", "-o", out]
+        run(hcmd)
         helpers[abi] = out
 
     # Generate embedded helper array exactly as ggx_launch.c expects.

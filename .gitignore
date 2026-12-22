@@ -2,4 +2,12 @@ build/
 dist/
 __pycache__/
 *.pyc
+native/build_obj/
 *.idsig
+
+# GGHook ARM64 agent is needed by tools/build_native.py
+!native/dist/
+!native/dist/libgghook_agent.so
+
+# built release binaries are attached to GitHub Releases
+release/hook/*.apk

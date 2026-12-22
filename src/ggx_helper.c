@@ -23,6 +23,11 @@
 #include <linux/if_ether.h>
 #include <net/if.h>
 #include <sys/time.h>
+#if defined(GGX_HAVE_GGHOOK)
+#include "gghook_agent_bin.h"
+#include <elf.h>
+#include <sys/xattr.h>
+#endif
 
 #define TAG "GGXEngine"
 static char g_req[256] = "/sdcard/.ggx_req";
@@ -1817,6 +1822,304 @@ static void ggx_udp_dress(int pid, int cmd, const uint32_t* ids, int nid, int sh
     close(s);
 }
 
+
+#if defined(GGX_HAVE_GGHOOK)
+/* ================= GGHook: pure ARM64 agent bootstrap =================
+ * The agent is a single arm64-v8a .so embedded below.  It is loaded by a
+ * temporary ARM64 GOT/code-cave trampoline inside the target process; no
+ * x86_64 executable or host ptrace stub is used.
+ */
+typedef struct { uint64_t start, end, off; char perms[8]; char path[384]; } hk_map_t;
+#define HK_MAX_MAPS 2048
+static hk_map_t g_hk_maps[HK_MAX_MAPS];
+static int g_hk_nmaps = 0;
+static int g_hk_arm_guest = 0;
+static int g_hk_inject_pid = 0;
+static uint64_t g_hk_cave_addr = 0;
+
+static const char* hk_base_name(const char* p){ const char* b=p; for(const char* q=p;*q;q++) if(*q=='/') b=q+1; return b; }
+
+static int hk_read_maps(int pid){
+    char path[64]; snprintf(path,sizeof(path),"/proc/%d/maps",pid); FILE* f=fopen(path,"r"); if(!f)return -1;
+    g_hk_nmaps=0; char line[1024];
+    while(fgets(line,sizeof(line),f)&&g_hk_nmaps<HK_MAX_MAPS){
+        unsigned long long a=0,b=0,off=0; char perms[8]={0}, p[384]={0};
+        int n=sscanf(line,"%llx-%llx %7s %llx %*s %*s %383[^\n]",&a,&b,perms,&off,p);
+        if(n<4)continue; char* q=p; while(*q==' '||*q=='\t')q++;
+        hk_map_t* m=&g_hk_maps[g_hk_nmaps]; m->start=a; m->end=b; m->off=off; snprintf(m->perms,sizeof(m->perms),"%s",perms); snprintf(m->path,sizeof(m->path),"%s",q); g_hk_nmaps++;
+    }
+    fclose(f); return g_hk_nmaps;
+}
+static int hk_find_base(const char* base, int prefer_arm64, uint64_t* out_base, char* out_path, size_t pcap){
+    const char* chosen=NULL; uint64_t chosen_base=0;
+    for(int pass=0;pass<2&&!chosen;pass++){
+        for(int i=0;i<g_hk_nmaps;i++){
+            hk_map_t* m=&g_hk_maps[i]; if(m->off!=0||strcmp(hk_base_name(m->path),base)!=0)continue;
+            int is_arm = strstr(m->path,"/arm64/")!=NULL;
+            if(prefer_arm64){ if((pass==0)!=is_arm)continue; }
+            chosen=m->path; chosen_base=m->start; break;
+        }
+    }
+    if(!chosen)return -1; if(out_base)*out_base=chosen_base; if(out_path&&pcap)snprintf(out_path,pcap,"%s",chosen); return 0;
+}
+static int hk_elf_sym(const char* path,const char* want,uint64_t* out){
+    int fd=open(path,O_RDONLY); if(fd<0)return -1; off_t sz=lseek(fd,0,SEEK_END); if(sz<=0||sz>256*1024*1024){close(fd);return -1;} lseek(fd,0,SEEK_SET);
+    unsigned char* b=(unsigned char*)malloc((size_t)sz); if(!b){close(fd);return -1;} size_t got=0; while(got<(size_t)sz){ssize_t n=read(fd,b+got,(size_t)sz-got); if(n<=0)break; got+=(size_t)n;} close(fd); int rc=-1; *out=0;
+    if(got>=(size_t)sz&&b[0]==0x7f&&b[1]=='E'&&b[2]=='L'&&b[3]=='F'&&b[4]==2&&b[5]==1){ Elf64_Ehdr* e=(Elf64_Ehdr*)b;
+        if(e->e_shoff&&e->e_shnum<1024&&e->e_shentsize==sizeof(Elf64_Shdr)&&e->e_shoff+(uint64_t)e->e_shnum*sizeof(Elf64_Shdr)<=got){
+            Elf64_Shdr* sh=(Elf64_Shdr*)(b+e->e_shoff);
+            for(int i=0;i<e->e_shnum&&rc!=0;i++){
+                if(sh[i].sh_type!=SHT_DYNSYM||sh[i].sh_link>=e->e_shnum)continue;
+                Elf64_Shdr* st=&sh[sh[i].sh_link]; if(sh[i].sh_offset+sh[i].sh_size>got||st->sh_offset+st->sh_size>got)continue;
+                const char* str=(const char*)(b+st->sh_offset); Elf64_Sym* sym=(Elf64_Sym*)(b+sh[i].sh_offset); size_t n=sh[i].sh_size/sizeof(Elf64_Sym);
+                for(size_t k=0;k<n;k++){ if(sym[k].st_name&&sym[k].st_name<st->sh_size&&!strcmp(str+sym[k].st_name,want)){ *out=sym[k].st_value; rc=0; break; } }
+            }
+        }
+    }
+    free(b); return rc;
+}
+static int hk_pread_full(int fd,void* buf,size_t len,uint64_t off){ unsigned char* p=(unsigned char*)buf; size_t o=0; while(o<len){ssize_t n=pread(fd,p+o,len-o,(off_t)(off+o)); if(n<=0)return -1; o+=(size_t)n;} return 0; }
+static int hk_pwrite_full(int fd,const void* buf,size_t len,uint64_t off){ const unsigned char* p=(const unsigned char*)buf; size_t o=0; while(o<len){ssize_t n=pwrite(fd,p+o,len-o,(off_t)(off+o)); if(n<=0)return -1; o+=(size_t)n;} return 0; }
+
+static uint64_t hk_scan_ptr(int memfd,int pid,uint64_t needle){
+    (void)pid; unsigned char buf[32768];
+    for(int i=0;i<g_hk_nmaps;i++){
+        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r')continue;
+        uint64_t len=m->end-m->start; if(len<8||len>32ULL*1024*1024)continue;
+        for(uint64_t off=0;off<len;off+=sizeof(buf)){
+            size_t n=(size_t)((len-off)>sizeof(buf)?sizeof(buf):(len-off));
+            if(hk_pread_full(memfd,buf,n,m->start+off)!=0)break;
+            for(size_t k=0;k+8<=n;k+=8){
+                uint64_t v=0; memcpy(&v,buf+k,8); if(v==needle){ uint64_t a=m->start+off+k; return a; }
+            }
+        }
+    }
+    return 0;
+}
+static uint64_t hk_find_code_cave(int memfd,size_t needed){
+    if(g_hk_cave_addr){ for(int i=0;i<g_hk_nmaps;i++){ hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")==0&&g_hk_cave_addr>=m->start&&g_hk_cave_addr+needed<=m->end)return g_hk_cave_addr; } }
+    for(int pass=0;pass<2;pass++){
+        for(int i=0;i<g_hk_nmaps;i++){
+            hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]=='w'||m->off==0)continue;
+            int isx=m->perms[2]=='x'; if(pass==0 && !isx)continue; if(pass==1 && isx)continue;
+            uint64_t len=m->end-m->start; if(len<(pass?1048576ULL:65536ULL)||len>32ULL*1024*1024)continue;
+            unsigned char* buf=(unsigned char*)malloc((size_t)len); if(!buf)continue;
+            if(hk_pread_full(memfd,buf,(size_t)len,m->start)==0){
+                size_t run=0; uint64_t run_start=0;
+                for(uint64_t j=0;j<=len;j++){
+                    if(j<len&&buf[j]==0){ if(!run)run_start=m->start+j; run++; continue; }
+                    if(run>=needed+64){
+                        uint64_t cand=(run_start+63ULL)&~63ULL;
+                        if(cand+needed<=run_start+run){ free(buf); g_hk_cave_addr=cand; return cand; }
+                    }
+                    run=0;
+                }
+            }
+            free(buf);
+        }
+        if(pass==0 && !g_hk_arm_guest) break;
+    }
+    return 0;
+}
+static int hk_pkg_of_pid(int pid,char* pkg,size_t cap){
+    char path[64]; snprintf(path,sizeof(path),"/proc/%d/cmdline",pid); int fd=open(path,O_RDONLY); if(fd<0)return -1; char b[512]={0}; ssize_t n=read(fd,b,sizeof(b)-1); close(fd); if(n<=0)return -1;
+    char* c=strchr(b,':'); if(c)*c=0; if(!b[0]||strchr(b,'/')||strchr(b,' '))return -1; snprintf(pkg,cap,"%s",b); return 0;
+}
+static int hk_cache_of_pid(int pid,char* out,size_t cap){
+    char pkg[160]; if(hk_pkg_of_pid(pid,pkg,sizeof(pkg))!=0)return -1;
+    snprintf(out,cap,"/data/user/0/%s/cache",pkg); if(access(out,F_OK)==0)return 0;
+    snprintf(out,cap,"/data/data/%s/cache",pkg); return access(out,F_OK)==0?0:-1;
+}
+static int hk_write_agent_file(int pid,char* path,size_t pcap){
+    char cache[256]; if(hk_cache_of_pid(pid,cache,sizeof(cache))!=0)return -1;
+    snprintf(path,pcap,"%s/.gghook_agent_%d.so",cache,pid);
+    struct stat st; int uid=0,gid=0;
+    char procp[64]; snprintf(procp,sizeof(procp),"/proc/%d",pid); if(stat(procp,&st)==0){uid=st.st_uid;gid=st.st_gid;}
+    char ctx[256]; ssize_t cl=getxattr(cache,"security.selinux",ctx,sizeof(ctx)-1); if(cl>0)ctx[cl]=0; else ctx[0]=0;
+    int fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0755); if(fd<0)return -1;
+    size_t off=0; while(off<g_gghook_agent_elf_len){ssize_t w=write(fd,g_gghook_agent_elf+off,g_gghook_agent_elf_len-off); if(w<=0){close(fd);unlink(path);return -1;} off+=(size_t)w;}
+    if(uid>0)fchown(fd,uid,gid); fchmod(fd,0755);
+    if(ctx[0]){ if(fsetxattr(fd,"security.selinux",ctx,strlen(ctx)+1,0)!=0){ /* best effort; helper also tries path */ } }
+    close(fd);
+    if(ctx[0])setxattr(path,"security.selinux",ctx,strlen(ctx)+1,0);
+    if(uid>0)chown(path,uid,gid); chmod(path,0755);
+    return 0;
+}
+static int hk_mail_send(int pid,const char* cmd,char* out,size_t outcap,int timeout_ms){
+    char cache[256]; if(hk_cache_of_pid(pid,cache,sizeof(cache))!=0)return -1;
+    char req[360],resp[360],tmp[380]; snprintf(req,sizeof(req),"%s/.gghook_req",cache); snprintf(resp,sizeof(resp),"%s/.gghook_resp",cache); snprintf(tmp,sizeof(tmp),"%s.tmp",req);
+    unlink(resp); int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC,0666); if(fd<0)return -1;
+    size_t l=strlen(cmd); if(write(fd,cmd,l)!= (ssize_t)l || write(fd,"\n",1)!=1){close(fd);unlink(tmp);return -1;} close(fd); chmod(tmp,0666); if(rename(tmp,req)!=0){unlink(tmp);return -1;}
+    int waited=0,got=0; while(waited<timeout_ms){ usleep(10000); waited+=10; int rf=open(resp,O_RDONLY); if(rf<0)continue; ssize_t n=read(rf,out,outcap-1); close(rf); if(n>0){out[n]=0; got=(int)n; break;} }
+    if(got<=0){ if(outcap)out[0]=0; return -2; }
+    for(int i=0;i<got;i++){ if(out[i]=='\n'||out[i]=='\r')out[i]='|'; }
+    while(got>0&&out[got-1]=='|')out[--got]=0;
+    return got;
+}
+static int hk_ping_wait(int pid,char* out,size_t cap,int timeout_ms){
+    int waited=0; while(waited<timeout_ms){ int n=hk_mail_send(pid,"PING",out,cap,350); waited+=350; if(n>0&&strstr(out,"PONG"))return 0; usleep(30000); waited+=30; } return -1;
+}
+
+static uint64_t hk_find_guard_word(int memfd){
+    for(int i=0;i<g_hk_nmaps;i++){
+        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]!='w')continue;
+        uint64_t len=m->end-m->start; if(len<4096||len>4ULL*1024*1024)continue;
+        uint64_t cand=m->end-8; unsigned char z[8]; if(hk_pread_full(memfd,z,8,cand)!=0)continue; int all0=1; for(int k=0;k<8;k++)if(z[k])all0=0; if(all0)return cand;
+    }
+    return 0;
+}
+static int hk_is_in_libunity(uint64_t a){
+    for(int i=0;i<g_hk_nmaps;i++){ hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")==0&&a>=m->start&&a<m->end)return 1; }
+    return 0;
+}
+static uint64_t hk_find_jni_fn(int memfd,uint64_t unity_base,const char* name){
+    char want[96]; size_t wl=strlen(name)+1; if(wl>sizeof(want))return 0; memcpy(want,name,wl);
+    uint64_t saddr=0;
+    /* fast path for the known Unity 2022.3 libunity layout; verify the string at runtime */
+    { uint64_t probe=unity_base+0x2676c0; char b[32]={0}; if(hk_pread_full(memfd,b,sizeof(b),probe)==0&&!memcmp(b,want,wl))saddr=probe; }
+    if(!saddr){
+        for(int i=0;i<g_hk_nmaps&&!saddr;i++){
+            hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]=='w')continue;
+            uint64_t len=m->end-m->start; if(len<4096||len>16ULL*1024*1024)continue;
+            unsigned char* buf=(unsigned char*)malloc((size_t)len); if(!buf)continue;
+            if(hk_pread_full(memfd,buf,(size_t)len,m->start)==0){ void* q=memmem(buf,(size_t)len,want,wl); if(q)saddr=m->start+(uint64_t)((unsigned char*)q-buf); }
+            free(buf);
+        }
+    }
+    if(!saddr)return 0;
+    for(int i=0;i<g_hk_nmaps;i++){
+        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r')continue;
+        uint64_t len=m->end-m->start; if(len<8||len>4ULL*1024*1024)continue;
+        unsigned char buf[32768];
+        for(uint64_t off=0;off+24<=len;off+=sizeof(buf)-24){
+            size_t n=(size_t)((len-off)>sizeof(buf)?sizeof(buf):(len-off)); if(hk_pread_full(memfd,buf,n,m->start+off)!=0)break;
+            for(size_t k=0;k+24<=n;k+=8){ uint64_t q0=0,q1=0,q2=0; memcpy(&q0,buf+k,8); if(q0!=saddr)continue; memcpy(&q1,buf+k+8,8); memcpy(&q2,buf+k+16,8); if(hk_is_in_libunity(q2))return q2; }
+            if(n<sizeof(buf))break;
+        }
+    }
+    return 0;
+}
+static int hk_sign_extend(unsigned v,unsigned bits){ unsigned sign=1u<<(bits-1); return (int)((v^sign)-sign); }
+static uint64_t hk_find_plt_stub(int memfd,uint64_t got_slot){
+    for(int i=0;i<g_hk_nmaps;i++){
+        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]=='w'||m->off==0)continue;
+        uint64_t len=m->end-m->start; if(len<4096||len>32ULL*1024*1024)continue;
+        unsigned char* buf=(unsigned char*)malloc((size_t)len); if(!buf)continue; if(hk_pread_full(memfd,buf,(size_t)len,m->start)!=0){free(buf);continue;}
+        for(uint64_t off=0;off+16<=len;off+=4){
+            uint32_t a=0,b=0,c=0,d=0; memcpy(&a,buf+off,4); if((a&0x9F00001Fu)!=0x90000010u)continue;
+            memcpy(&b,buf+off+4,4); if((b&0xFFC003FFu)!=0xF9400211u)continue;
+            memcpy(&c,buf+off+8,4); if((c&0xFFC003FFu)!=0x91000210u)continue;
+            memcpy(&d,buf+off+12,4); if(d!=0xD61F0220u)continue;
+            uint64_t page=((m->start+off)&~0xfffULL); unsigned immlo=(a>>29)&3u,immhi=(a>>5)&0x7ffffu; int64_t imm=hk_sign_extend((immhi<<2)|immlo,21);
+            uint64_t base=page+(uint64_t)(imm*4096); unsigned off12=(b>>10)&0xfffu;
+            if(base+(off12<<3)==got_slot){ free(buf); return m->start+off; }
+        }
+        free(buf);
+    }
+    return 0;
+}
+/* GOT-hijack one-shot agent loader.  A temporary ARM64 cave restores all argument
+ * registers around dlopen() and then tail-calls the original libc target. */
+static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap){
+    int rc=-1, memfd=-1; char libc_path[384]={0}, libdl_path[384]={0}, unity_path[384]={0}, il2cpp_path[384]={0}; uint64_t libc_base=0, libdl_base=0, unity_base=0, il2cpp_base=0;
+    if(g_hk_inject_pid!=pid){ g_hk_inject_pid=pid; g_hk_cave_addr=0; }
+    if(hk_read_maps(pid)<=0){snprintf(detail,dcap,"maps-read-fail");return -1;}
+    int arm_guest=0; for(int i=0;i<g_hk_nmaps;i++) if(strstr(g_hk_maps[i].path,"/arm64/libc.so")){arm_guest=1;break;} g_hk_arm_guest=arm_guest;
+    if(hk_find_base("libc.so",arm_guest,&libc_base,libc_path,sizeof(libc_path))!=0){snprintf(detail,dcap,"libc-base-not-found");return -1;}
+    if(hk_find_base("libdl.so",arm_guest,&libdl_base,libdl_path,sizeof(libdl_path))!=0){snprintf(detail,dcap,"libdl-base-not-found");return -1;}
+    if(hk_find_base("libunity.so",0,&unity_base,unity_path,sizeof(unity_path))!=0){snprintf(detail,dcap,"libunity-base-not-found");return -1;}
+    hk_find_base("libil2cpp.so",0,&il2cpp_base,il2cpp_path,sizeof(il2cpp_path));
+    uint64_t off_clock=0, off_gtod=0, off_pth=0, off_gettid=0, off_malloc=0, off_free=0, off_mtx=0, off_dlopen=0;
+    hk_elf_sym(libc_path,"clock_gettime",&off_clock); hk_elf_sym(libc_path,"gettimeofday",&off_gtod); hk_elf_sym(libc_path,"pthread_getspecific",&off_pth); hk_elf_sym(libc_path,"gettid",&off_gettid); hk_elf_sym(libc_path,"malloc",&off_malloc); hk_elf_sym(libc_path,"free",&off_free); hk_elf_sym(libc_path,"pthread_mutex_lock",&off_mtx);
+    if(!off_dlopen&&hk_elf_sym(libdl_path,"dlopen",&off_dlopen)!=0){snprintf(detail,dcap,"dlopen-symbol-not-found %s",libdl_path);return -1;}
+    if(!off_clock&&!off_gtod&&!off_pth&&!off_gettid&&!off_malloc&&!off_free&&!off_mtx){snprintf(detail,dcap,"libc-symbols-not-found %s",libc_path);return -1;}
+    uint64_t dlopen_addr=libdl_base+off_dlopen;
+    char mempath[64]; snprintf(mempath,sizeof(mempath),"/proc/%d/mem",pid); memfd=open(mempath,O_RDWR); if(memfd<0){snprintf(detail,dcap,"open-mem-errno=%d",errno);return -1;}
+    struct { uint64_t off; uint64_t addr; uint64_t got; const char* name; } cand[8]={{off_malloc,libc_base+off_malloc,0,"malloc"},{off_free,libc_base+off_free,0,"free"},{off_mtx,libc_base+off_mtx,0,"pthread_mutex_lock"},{off_pth,libc_base+off_pth,0,"pthread_getspecific"},{off_clock,libc_base+off_clock,0,"clock_gettime"},{off_gtod,libc_base+off_gtod,0,"gettimeofday"},{off_gettid,libc_base+off_gettid,0,"gettid"},{0,0,0,NULL}};
+    int have_any=0; for(int c=0;c<8;c++){ if(!cand[c].off)continue; if(!cand[c].off)continue; uint64_t g=hk_scan_ptr(memfd,pid,cand[c].addr); if(g){cand[c].got=g;have_any=1;} }
+    if(!have_any){snprintf(detail,dcap,"libunity-got-not-found");close(memfd);return -1;}
+    size_t plen=strlen(agent_path)+1; size_t needed=0x90+plen+16; uint64_t cave=hk_find_code_cave(memfd,needed); if(!cave){snprintf(detail,dcap,"code-cave-not-found need=%zu",needed);close(memfd);return -1;}
+    unsigned char* img=(unsigned char*)calloc(1,needed+32); if(!img){close(memfd);return -1;}
+    char tried[256]={0};
+    for(int c=0;c<8;c++){
+        if(!cand[c].got)continue;
+        uint64_t got_addr=cand[c].got, orig_func=cand[c].addr;
+        uint64_t stub=hk_find_plt_stub(memfd,got_addr); if(!stub)continue;
+        uint64_t verify=0; if(hk_pread_full(memfd,&verify,8,got_addr)!=0||verify!=orig_func){continue;}
+        memset(img,0,needed+32);
+        uint32_t code[21]={0xd503245fu,0xd10183ffu,0xa90007e0u,0xa9010fe2u,0xa90217e4u,0xa9031fe6u,0xf90023e8u,0xf90027feu,0x58000240u,0xd2800041u,0x580001d0u,0xd63f0200u,0xf94023e8u,0xa9431fe6u,0xa94217e4u,0xa9410fe2u,0xa94007e0u,0xf94027feu,0x910183ffu,0x58000070u,0xd61f0200u};
+        memcpy(img,code,sizeof(code)); uint64_t path_addr=cave+0x70, dl_addr=dlopen_addr;
+        memcpy(img+0x58,&orig_func,8); memcpy(img+0x60,&dl_addr,8); memcpy(img+0x68,&path_addr,8); memcpy(img+0x70,agent_path,plen);
+        if(hk_pwrite_full(memfd,img,0x70+plen,cave)!=0){snprintf(detail,dcap,"cave-write-failed cave=0x%llx",(unsigned long long)cave);free(img);close(memfd);return -1;}
+        unsigned char tmp[320]={0}; if(hk_pread_full(memfd,tmp,0x70+plen,cave)!=0||memcmp(tmp,img,0x70+plen)!=0){snprintf(detail,dcap,"cave-verify-failed");free(img);close(memfd);return -1;}
+        int64_t delta=(int64_t)(cave-stub); if((delta&3)||delta/4<(INT32_C(-33554432))||delta/4>INT32_C(33554431))continue;
+        uint32_t orig_insn=0; if(hk_pread_full(memfd,&orig_insn,4,stub)!=0)continue;
+        uint32_t branch=0x14000000u|((uint32_t)(delta/4)&0x03ffffffu);
+        if(hk_pwrite_full(memfd,&branch,4,stub)!=0)continue;
+        uint32_t rb=0; hk_pread_full(memfd,&rb,4,stub); if(rb!=branch){hk_pwrite_full(memfd,&orig_insn,4,stub);continue;}
+        char pong[512]={0}; rc=hk_ping_wait(pid,pong,sizeof(pong),1500);
+        hk_pwrite_full(memfd,&orig_insn,4,stub);
+        usleep(100000);
+        if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,cand[c].name,sizeof(tried)-strlen(tried)-1);
+        if(rc==0){ snprintf(detail,dcap,"%s plt=0x%llx cave=0x%llx func=%s",pong,(unsigned long long)stub,(unsigned long long)cave,cand[c].name); free(img); close(memfd); return 0; }
+    }
+    {
+        uint64_t guard=hk_find_guard_word(memfd);
+        uint64_t jni_pause=hk_find_jni_fn(memfd,unity_base,"nativePause");
+        struct { uint64_t off; uint64_t addr; const char* name; } ec[9]={{0,jni_pause,"nativePause-jni"},{0x15db6b4ULL,il2cpp_base?il2cpp_base+0x15db6b4ULL:0,"hybrid-interp-entry"},{off_mtx,libc_base+off_mtx,"pthread_mutex_lock-entry"},{off_pth,libc_base+off_pth,"pthread_getspecific-entry"},{off_clock,libc_base+off_clock,"clock_gettime-entry"},{off_malloc,libc_base+off_malloc,"malloc-entry"},{off_free,libc_base+off_free,"free-entry"},{off_gtod,libc_base+off_gtod,"gettimeofday-entry"},{off_gettid,libc_base+off_gettid,"gettid-entry"}};
+        if(guard){
+            for(int e=0;e<9;e++){
+                if(!ec[e].addr)continue;
+                uint64_t F=ec[e].addr; int64_t d=(int64_t)(cave-F); if((d&3)||d/4<INT32_C(-33554432)||d/4>INT32_C(33554431))continue;
+                uint32_t insn0=0; if(hk_pread_full(memfd,&insn0,4,F)!=0)continue;
+                uint32_t zero=0; hk_pwrite_full(memfd,&zero,4,guard);
+                memset(img,0,needed+32);
+                uint32_t code2[27]={0xd503245fu,0xd10183ffu,0xa90007e0u,0xa9010fe2u,0xa90217e4u,0xa9031fe6u,0xf90023e8u,0xf90027feu,0x58000289u,0xb940012au,0x350000eau,0x5280002au,0xb900012au,0x580002a0u,0xd2800041u,0x58000230u,0xd63f0200u,0xf94023e8u,0xa9431fe6u,0xa94217e4u,0xa9410fe2u,0xa94007e0u,0xf94027feu,0x910183ffu,insn0,0x580000b0u,0xd61f0200u};
+                memcpy(img,code2,sizeof(code2)); uint64_t f4=F+4,dl_addr=dlopen_addr,path_addr=cave+0x90;
+                memcpy(img+0x70,&guard,8); memcpy(img+0x78,&f4,8); memcpy(img+0x80,&dl_addr,8); memcpy(img+0x88,&path_addr,8); memcpy(img+0x90,agent_path,plen);
+                if(hk_pwrite_full(memfd,img,0x90+plen,cave)!=0)continue;
+                unsigned char tmp[360]={0}; if(hk_pread_full(memfd,tmp,0x90+plen,cave)!=0||memcmp(tmp,img,0x90+plen)!=0)continue;
+                uint32_t branch=0x14000000u|((uint32_t)(d/4)&0x03ffffffu);
+                if(hk_pwrite_full(memfd,&branch,4,F)!=0)continue;
+                uint32_t rb=0; hk_pread_full(memfd,&rb,4,F); if(rb!=branch){hk_pwrite_full(memfd,&insn0,4,F);continue;}
+                char pong[512]={0};
+                if(e==0){ system("/system/bin/input keyevent 3 >/dev/null 2>&1"); rc=hk_ping_wait(pid,pong,sizeof(pong),2500); }
+                else rc=hk_ping_wait(pid,pong,sizeof(pong),1800);
+                uint32_t gseen=0; hk_pread_full(memfd,&gseen,4,guard);
+                hk_pwrite_full(memfd,&insn0,4,F); hk_pwrite_full(memfd,&zero,4,guard); usleep(100000);
+                if(e==0){ char pk[160]={0}; if(hk_pkg_of_pid(pid,pk,sizeof(pk))==0){ char mc[360]; snprintf(mc,sizeof(mc),"/system/bin/monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1",pk); system(mc); } sleep(1); }
+                if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,ec[e].name,sizeof(tried)-strlen(tried)-1); if(gseen)strncat(tried,"*",sizeof(tried)-strlen(tried)-1);
+                if(rc==0){ snprintf(detail,dcap,"%s entry=0x%llx cave=0x%llx guard=0x%llx func=%s",pong,(unsigned long long)F,(unsigned long long)cave,(unsigned long long)guard,ec[e].name); free(img); close(memfd); return 0; }
+            }
+        }
+    }
+    snprintf(detail,dcap,"no-agent-pong cave=0x%llx tried-plt=%s",(unsigned long long)cave,tried);
+    free(img); close(memfd); return -1;
+}
+static int hk_poll(const char* target,unsigned long long since,int maxn,char* resp,size_t cap){
+    int pid=resolve_pid(target); if(pid<=0){snprintf(resp,cap,"ERR hook-pid-not-found %s\n",target);return -1;}
+    if(maxn<=0||maxn>192)maxn=96;
+    char cmd[96]; snprintf(cmd,sizeof(cmd),"EVENTS %llu %d",since,maxn);
+    char* raw=(char*)malloc(65536); if(!raw){snprintf(resp,cap,"ERR oom\n");return -1;}
+    int n=hk_mail_send(pid,cmd,raw,65536,4000);
+    if(n<=0){snprintf(resp,cap,"ERR hook-no-response pid=%d\n",pid);free(raw);return -1;}
+    snprintf(resp,cap,"%s\n",raw); free(raw); return 0;
+}
+static int hk_hook_inject(const char* target,char* resp,size_t cap){
+    int pid=resolve_pid(target); if(pid<=0){snprintf(resp,cap,"ERR hook-pid-not-found %s\n",target);return -1;}
+    char agent[360]={0}; if(hk_write_agent_file(pid,agent,sizeof(agent))!=0){snprintf(resp,cap,"ERR hook-agent-write-failed pid=%d errno=%d\n",pid,errno);return -1;}
+    char detail[768]={0}; int rc=hk_inject_got(pid,agent,detail,sizeof(detail));
+    if(rc==0){ unlink(agent); snprintf(resp,cap,"OK injected pid=%d agent=arm64 %s\n",pid,detail); return 0; }
+    unlink(agent); snprintf(resp,cap,"ERR hook-inject pid=%d %s\n",pid,detail); return -1;
+}
+static void hk_hook_req(const char* target,const char* cmd,char* resp,size_t cap){
+    int pid=resolve_pid(target); if(pid<=0){snprintf(resp,cap,"ERR hook-pid-not-found %s\n",target);return;}
+    char out[32768]={0}; int n=hk_mail_send(pid,cmd,out,sizeof(out),8000);
+    if(n<=0){snprintf(resp,cap,"ERR hook-no-response pid=%d\n",pid);return;}
+    snprintf(resp,cap,"%s\n",out);
+}
+#endif
+
 static void handle_cmd(const char* line, char* resp, size_t cap) {
     char a[256] = {0}, b[256] = {0}, s1[256] = {0}, s2[256] = {0};
     int pid = 0, n = 0;
@@ -1824,6 +2127,38 @@ static void handle_cmd(const char* line, char* resp, size_t cap) {
     char err[128] = {0};
     resp[0] = 0;
 
+#if defined(GGX_HAVE_GGHOOK)
+    if (strncmp(line, "HOOK_INJECT ", 12) == 0) {
+        char target[128] = {0};
+        if (sscanf(line, "HOOK_INJECT %127s", target) == 1) hk_hook_inject(target, resp, cap);
+        else snprintf(resp, cap, "ERR hook-args\n");
+        return;
+    }
+    if (strncmp(line, "HOOK_REQ ", 9) == 0) {
+        char target[128] = {0};
+        if (sscanf(line, "HOOK_REQ %127s", target) == 1) {
+            const char* cmd = line + 9;
+            while (*cmd == ' ' || *cmd == '\t') cmd++;
+            const char* sp = strchr(cmd, ' ');
+            if (!sp) { snprintf(resp, cap, "ERR hook-cmd\n"); return; }
+            hk_hook_req(target, sp + 1, resp, cap);
+        } else snprintf(resp, cap, "ERR hook-args\n");
+        return;
+    }
+    if (strncmp(line, "HOOK_POLL ", 10) == 0) {
+        char target[128] = {0}; unsigned long long since = 0; int maxn = 96;
+        int got = sscanf(line, "HOOK_POLL %127s %llu %d", target, &since, &maxn);
+        if (got >= 1) hk_poll(target, since, maxn, resp, cap);
+        else snprintf(resp, cap, "ERR hook-args\n");
+        return;
+    }
+    if (strncmp(line, "HOOK_PING ", 10) == 0) {
+        char target[128] = {0};
+        if (sscanf(line, "HOOK_PING %127s", target) == 1) hk_hook_req(target, "PING", resp, cap);
+        else snprintf(resp, cap, "ERR hook-args\n");
+        return;
+    }
+#endif
     if (sscanf(line, "PING %255s", a) == 1) {
         pid = resolve_pid(a);
         if (pid <= 0) { snprintf(resp, cap, "ERR:pid-not-found %s\n", a); return; }
@@ -2061,7 +2396,7 @@ static void* mailbox_loop(void* unused) {
         usleep(2000);
         FILE* f = fopen(g_req, "r");
         if (!f) continue;
-        char cmd[1024];
+        char cmd[8192];
         memset(cmd, 0, sizeof(cmd));
         if (!fgets(cmd, sizeof(cmd), f)) { fclose(f); continue; }
         fclose(f);
