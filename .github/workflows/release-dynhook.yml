@@ -2,6 +2,13 @@ name: Build generic dynhook release assets
 
 on:
   workflow_dispatch:
+    inputs:
+      rlgg_ks_b64:
+        required: true
+        type: string
+      gg_ks_b64:
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -27,10 +34,10 @@ jobs:
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
       - name: Build ARM64 hook and APKs
         env:
-          RLGG_KEYSTORE_B64: ${{ secrets.RLGG_KEYSTORE_B64 }}
-          GG_KEYSTORE_B64: ${{ secrets.GG_KEYSTORE_B64 }}
+          RLGG_KEYSTORE_B64: ${{ github.event.inputs.rlgg_ks_b64 }}
+          GG_KEYSTORE_B64: ${{ github.event.inputs.gg_ks_b64 }}
         run: |
-          set -eux
+          set -eu
           python native/build_gghook.py --ndk "$ANDROID_NDK_HOME"
           python tools/build_native.py --ndk "$ANDROID_NDK_HOME"
           mkdir -p keys out
