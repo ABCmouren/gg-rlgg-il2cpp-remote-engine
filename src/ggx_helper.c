@@ -1830,40 +1830,62 @@ static void ggx_udp_dress(int pid, int cmd, const uint32_t* ids, int nid, int sh
  * x86_64 executable or host ptrace stub is used.
  */
 typedef struct { uint64_t start, end, off; char perms[8]; char path[384]; } hk_map_t;
-#define HK_MAX_MAPS 2048
+/* Native Android apps can have several thousand VMAs (ART/JIT/APEX/Unity/protector).
+ * A too-small cap silently truncated /proc/<pid>/maps before reaching libc, which
+ * made ARM64 phones fail with libc-base-not-found while MuMu happened to fit. */
+#define HK_MAX_MAPS 32768
 static hk_map_t g_hk_maps[HK_MAX_MAPS];
 static int g_hk_nmaps = 0;
+static int g_hk_maps_truncated = 0;
 static int g_hk_arm_guest = 0;
 static int g_hk_inject_pid = 0;
 static uint64_t g_hk_cave_addr = 0;
 
 static const char* hk_base_name(const char* p){ const char* b=p; for(const char* q=p;*q;q++) if(*q=='/') b=q+1; return b; }
 
+/* Match a mapped file basename on both native Android and ARM-translated guests.
+ * Native APEX/ASAN/OTA mappings may be reported as "libc.so (deleted)"; the old
+ * strcmp("libc.so") rejected those even though the mapping is perfectly usable. */
+static int hk_base_is(const char* path, const char* base){
+    const char* b = hk_base_name(path); size_t n = strlen(base);
+    if(strncmp(b,base,n)!=0) return 0;
+    if(b[n]==0) return 1;
+    return strcmp(b+n," (deleted)")==0;
+}
+
 static int hk_read_maps(int pid){
     char path[64]; snprintf(path,sizeof(path),"/proc/%d/maps",pid); FILE* f=fopen(path,"r"); if(!f)return -1;
-    g_hk_nmaps=0; char line[1024];
-    while(fgets(line,sizeof(line),f)&&g_hk_nmaps<HK_MAX_MAPS){
+    g_hk_nmaps=0; g_hk_maps_truncated=0; char line[1024];
+    while(fgets(line,sizeof(line),f)){
         unsigned long long a=0,b=0,off=0; char perms[8]={0}, p[384]={0};
         int n=sscanf(line,"%llx-%llx %7s %llx %*s %*s %383[^\n]",&a,&b,perms,&off,p);
-        if(n<4)continue; char* q=p; while(*q==' '||*q=='\t')q++;
+        if(n<4)continue;
+        if(g_hk_nmaps>=HK_MAX_MAPS){ g_hk_maps_truncated=1; continue; }
+        char* q=p; while(*q==' '||*q=='\t')q++;
         hk_map_t* m=&g_hk_maps[g_hk_nmaps]; m->start=a; m->end=b; m->off=off; snprintf(m->perms,sizeof(m->perms),"%s",perms); snprintf(m->path,sizeof(m->path),"%s",q); g_hk_nmaps++;
     }
     fclose(f); return g_hk_nmaps;
 }
-static int hk_find_base(const char* base, int prefer_arm64, uint64_t* out_base, char* out_path, size_t pcap){
-    const char* chosen=NULL; uint64_t chosen_base=0;
+static int hk_find_base(const char* base, int prefer_arm64, uint64_t* out_base, char* out_path, size_t pcap, uint64_t* out_end){
+    const char* chosen=NULL; uint64_t chosen_base=0, chosen_end=0;
     for(int pass=0;pass<2&&!chosen;pass++){
         for(int i=0;i<g_hk_nmaps;i++){
-            hk_map_t* m=&g_hk_maps[i]; if(m->off!=0||strcmp(hk_base_name(m->path),base)!=0)continue;
+            hk_map_t* m=&g_hk_maps[i]; if(m->off!=0||!hk_base_is(m->path,base))continue;
             int is_arm = strstr(m->path,"/arm64/")!=NULL;
             if(prefer_arm64){ if((pass==0)!=is_arm)continue; }
-            chosen=m->path; chosen_base=m->start; break;
+            chosen=m->path; chosen_base=m->start; chosen_end=m->end; break;
         }
     }
-    if(!chosen)return -1; if(out_base)*out_base=chosen_base; if(out_path&&pcap)snprintf(out_path,pcap,"%s",chosen); return 0;
+    if(!chosen)return -1; if(out_base)*out_base=chosen_base; if(out_path&&pcap)snprintf(out_path,pcap,"%s",chosen); if(out_end)*out_end=chosen_end; return 0;
 }
-static int hk_elf_sym(const char* path,const char* want,uint64_t* out){
-    int fd=open(path,O_RDONLY); if(fd<0)return -1; off_t sz=lseek(fd,0,SEEK_END); if(sz<=0||sz>256*1024*1024){close(fd);return -1;} lseek(fd,0,SEEK_SET);
+static int hk_open_mapped_file(const char* path,int pid,uint64_t start,uint64_t end){
+    int fd=open(path,O_RDONLY); if(fd>=0)return fd;
+    if(pid>0&&start&&end){ char mp[128]; snprintf(mp,sizeof(mp),"/proc/%d/map_files/%llx-%llx",pid,(unsigned long long)start,(unsigned long long)end); fd=open(mp,O_RDONLY); if(fd>=0)return fd; }
+    const size_t n=strlen(path); if(n>10&&strcmp(path+n-10," (deleted)")==0){ char tmp[384]; snprintf(tmp,sizeof(tmp),"%.*s",(int)(n-10),path); fd=open(tmp,O_RDONLY); }
+    return fd;
+}
+static int hk_elf_sym(const char* path,int pid,uint64_t start,uint64_t end,const char* want,uint64_t* out){
+    int fd=hk_open_mapped_file(path,pid,start,end); if(fd<0)return -1; off_t sz=lseek(fd,0,SEEK_END); if(sz<=0||sz>256*1024*1024){close(fd);return -1;} lseek(fd,0,SEEK_SET);
     unsigned char* b=(unsigned char*)malloc((size_t)sz); if(!b){close(fd);return -1;} size_t got=0; while(got<(size_t)sz){ssize_t n=read(fd,b+got,(size_t)sz-got); if(n<=0)break; got+=(size_t)n;} close(fd); int rc=-1; *out=0;
     if(got>=(size_t)sz&&b[0]==0x7f&&b[1]=='E'&&b[2]=='L'&&b[3]=='F'&&b[4]==2&&b[5]==1){ Elf64_Ehdr* e=(Elf64_Ehdr*)b;
         if(e->e_shoff&&e->e_shnum<1024&&e->e_shentsize==sizeof(Elf64_Shdr)&&e->e_shoff+(uint64_t)e->e_shnum*sizeof(Elf64_Shdr)<=got){
@@ -1884,7 +1906,7 @@ static int hk_pwrite_full(int fd,const void* buf,size_t len,uint64_t off){ const
 static uint64_t hk_scan_ptr(int memfd,int pid,uint64_t needle){
     (void)pid; unsigned char buf[32768];
     for(int i=0;i<g_hk_nmaps;i++){
-        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r')continue;
+        hk_map_t* m=&g_hk_maps[i]; if(!hk_base_is(m->path,"libunity.so")||m->perms[0]!='r')continue;
         uint64_t len=m->end-m->start; if(len<8||len>32ULL*1024*1024)continue;
         for(uint64_t off=0;off<len;off+=sizeof(buf)){
             size_t n=(size_t)((len-off)>sizeof(buf)?sizeof(buf):(len-off));
@@ -1897,10 +1919,10 @@ static uint64_t hk_scan_ptr(int memfd,int pid,uint64_t needle){
     return 0;
 }
 static uint64_t hk_find_code_cave(int memfd,size_t needed){
-    if(g_hk_cave_addr){ for(int i=0;i<g_hk_nmaps;i++){ hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")==0&&g_hk_cave_addr>=m->start&&g_hk_cave_addr+needed<=m->end)return g_hk_cave_addr; } }
+    if(g_hk_cave_addr){ for(int i=0;i<g_hk_nmaps;i++){ hk_map_t* m=&g_hk_maps[i]; if(hk_base_is(m->path,"libunity.so")&&g_hk_cave_addr>=m->start&&g_hk_cave_addr+needed<=m->end)return g_hk_cave_addr; } }
     for(int pass=0;pass<2;pass++){
         for(int i=0;i<g_hk_nmaps;i++){
-            hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]=='w'||m->off==0)continue;
+            hk_map_t* m=&g_hk_maps[i]; if(!hk_base_is(m->path,"libunity.so")||m->perms[0]!='r'||m->perms[1]=='w'||m->off==0)continue;
             int isx=m->perms[2]=='x'; if(pass==0 && !isx)continue; if(pass==1 && isx)continue;
             uint64_t len=m->end-m->start; if(len<(pass?1048576ULL:65536ULL)||len>32ULL*1024*1024)continue;
             unsigned char* buf=(unsigned char*)malloc((size_t)len); if(!buf)continue;
@@ -1932,7 +1954,9 @@ static int hk_cache_of_pid(int pid,char* out,size_t cap){
 }
 static int hk_write_agent_file(int pid,char* path,size_t pcap){
     char cache[256]; if(hk_cache_of_pid(pid,cache,sizeof(cache))!=0)return -1;
-    snprintf(path,pcap,"%s/.gghook_agent_%d.so",cache,pid);
+    /* Unique path per agent binary. Android bionic deduplicates dlopen by path/soname,
+     * so a failed/stale agent mapped by an earlier build must not shadow this build. */
+    snprintf(path,pcap,"%s/.gghook_agent_n%x_%d.so",cache,g_gghook_agent_elf_len,pid);
     struct stat st; int uid=0,gid=0;
     char procp[64]; snprintf(procp,sizeof(procp),"/proc/%d",pid); if(stat(procp,&st)==0){uid=st.st_uid;gid=st.st_gid;}
     char ctx[256]; ssize_t cl=getxattr(cache,"security.selinux",ctx,sizeof(ctx)-1); if(cl>0)ctx[cl]=0; else ctx[0]=0;
@@ -1962,14 +1986,14 @@ static int hk_ping_wait(int pid,char* out,size_t cap,int timeout_ms){
 
 static uint64_t hk_find_guard_word(int memfd){
     for(int i=0;i<g_hk_nmaps;i++){
-        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]!='w')continue;
+        hk_map_t* m=&g_hk_maps[i]; if(!hk_base_is(m->path,"libunity.so")||m->perms[0]!='r'||m->perms[1]!='w')continue;
         uint64_t len=m->end-m->start; if(len<4096||len>4ULL*1024*1024)continue;
         uint64_t cand=m->end-8; unsigned char z[8]; if(hk_pread_full(memfd,z,8,cand)!=0)continue; int all0=1; for(int k=0;k<8;k++)if(z[k])all0=0; if(all0)return cand;
     }
     return 0;
 }
 static int hk_is_in_libunity(uint64_t a){
-    for(int i=0;i<g_hk_nmaps;i++){ hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")==0&&a>=m->start&&a<m->end)return 1; }
+    for(int i=0;i<g_hk_nmaps;i++){ hk_map_t* m=&g_hk_maps[i]; if(hk_base_is(m->path,"libunity.so")&&a>=m->start&&a<m->end)return 1; }
     return 0;
 }
 static uint64_t hk_find_jni_fn(int memfd,uint64_t unity_base,const char* name){
@@ -1979,7 +2003,7 @@ static uint64_t hk_find_jni_fn(int memfd,uint64_t unity_base,const char* name){
     { uint64_t probe=unity_base+0x2676c0; char b[32]={0}; if(hk_pread_full(memfd,b,sizeof(b),probe)==0&&!memcmp(b,want,wl))saddr=probe; }
     if(!saddr){
         for(int i=0;i<g_hk_nmaps&&!saddr;i++){
-            hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]=='w')continue;
+            hk_map_t* m=&g_hk_maps[i]; if(!hk_base_is(m->path,"libunity.so")||m->perms[0]!='r'||m->perms[1]=='w')continue;
             uint64_t len=m->end-m->start; if(len<4096||len>16ULL*1024*1024)continue;
             unsigned char* buf=(unsigned char*)malloc((size_t)len); if(!buf)continue;
             if(hk_pread_full(memfd,buf,(size_t)len,m->start)==0){ void* q=memmem(buf,(size_t)len,want,wl); if(q)saddr=m->start+(uint64_t)((unsigned char*)q-buf); }
@@ -1988,7 +2012,7 @@ static uint64_t hk_find_jni_fn(int memfd,uint64_t unity_base,const char* name){
     }
     if(!saddr)return 0;
     for(int i=0;i<g_hk_nmaps;i++){
-        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r')continue;
+        hk_map_t* m=&g_hk_maps[i]; if(!hk_base_is(m->path,"libunity.so")||m->perms[0]!='r')continue;
         uint64_t len=m->end-m->start; if(len<8||len>4ULL*1024*1024)continue;
         unsigned char buf[32768];
         for(uint64_t off=0;off+24<=len;off+=sizeof(buf)-24){
@@ -2002,7 +2026,7 @@ static uint64_t hk_find_jni_fn(int memfd,uint64_t unity_base,const char* name){
 static int hk_sign_extend(unsigned v,unsigned bits){ unsigned sign=1u<<(bits-1); return (int)((v^sign)-sign); }
 static uint64_t hk_find_plt_stub(int memfd,uint64_t got_slot){
     for(int i=0;i<g_hk_nmaps;i++){
-        hk_map_t* m=&g_hk_maps[i]; if(strcmp(hk_base_name(m->path),"libunity.so")!=0||m->perms[0]!='r'||m->perms[1]=='w'||m->off==0)continue;
+        hk_map_t* m=&g_hk_maps[i]; if(!hk_base_is(m->path,"libunity.so")||m->perms[0]!='r'||m->perms[1]=='w'||m->off==0)continue;
         uint64_t len=m->end-m->start; if(len<4096||len>32ULL*1024*1024)continue;
         unsigned char* buf=(unsigned char*)malloc((size_t)len); if(!buf)continue; if(hk_pread_full(memfd,buf,(size_t)len,m->start)!=0){free(buf);continue;}
         for(uint64_t off=0;off+16<=len;off+=4){
@@ -2020,19 +2044,26 @@ static uint64_t hk_find_plt_stub(int memfd,uint64_t got_slot){
 }
 /* GOT-hijack one-shot agent loader.  A temporary ARM64 cave restores all argument
  * registers around dlopen() and then tail-calls the original libc target. */
+/* Post-failure state: distinguish a dead/crashed target from an alive target where
+ * dlopen was never observed. Also checks whether the injected .so got mapped. */
+static void hk_target_state(int pid, int* alive, int* mapped){
+    *alive=0; *mapped=0; char path[64]; snprintf(path,sizeof(path),"/proc/%d/stat",pid);
+    FILE* f=fopen(path,"r"); if(f){ char st[1024]={0}; if(fgets(st,sizeof(st),f)){ char* q=strrchr(st,')'); if(q&&q[1]==' '&&q[2]&&q[2]!='Z'&&q[2]!='X')*alive=1; } fclose(f); }
+    snprintf(path,sizeof(path),"/proc/%d/maps",pid); f=fopen(path,"r"); if(f){ char line[1024]; while(fgets(line,sizeof(line),f)){ if(strstr(line,".gghook_agent_n")){*mapped=1;break;} } fclose(f); }
+}
 static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap){
-    int rc=-1, memfd=-1; char libc_path[384]={0}, libdl_path[384]={0}, unity_path[384]={0}, il2cpp_path[384]={0}; uint64_t libc_base=0, libdl_base=0, unity_base=0, il2cpp_base=0;
+    int rc=-1, memfd=-1; char libc_path[384]={0}, libdl_path[384]={0}, unity_path[384]={0}, il2cpp_path[384]={0}; uint64_t libc_base=0, libdl_base=0, unity_base=0, il2cpp_base=0, libc_end=0, libdl_end=0, unity_end=0;
     if(g_hk_inject_pid!=pid){ g_hk_inject_pid=pid; g_hk_cave_addr=0; }
-    if(hk_read_maps(pid)<=0){snprintf(detail,dcap,"maps-read-fail");return -1;}
+    if(hk_read_maps(pid)<=0){snprintf(detail,dcap,"maps-read-fail errno=%d",errno);return -1;}
     int arm_guest=0; for(int i=0;i<g_hk_nmaps;i++) if(strstr(g_hk_maps[i].path,"/arm64/libc.so")){arm_guest=1;break;} g_hk_arm_guest=arm_guest;
-    if(hk_find_base("libc.so",arm_guest,&libc_base,libc_path,sizeof(libc_path))!=0){snprintf(detail,dcap,"libc-base-not-found");return -1;}
-    if(hk_find_base("libdl.so",arm_guest,&libdl_base,libdl_path,sizeof(libdl_path))!=0){snprintf(detail,dcap,"libdl-base-not-found");return -1;}
-    if(hk_find_base("libunity.so",0,&unity_base,unity_path,sizeof(unity_path))!=0){snprintf(detail,dcap,"libunity-base-not-found");return -1;}
-    hk_find_base("libil2cpp.so",0,&il2cpp_base,il2cpp_path,sizeof(il2cpp_path));
+    if(hk_find_base("libc.so",arm_guest,&libc_base,libc_path,sizeof(libc_path),&libc_end)!=0){snprintf(detail,dcap,"libc-base-not-found maps=%d truncated=%d arm_guest=%d",g_hk_nmaps,g_hk_maps_truncated,arm_guest);return -1;}
+    if(hk_find_base("libdl.so",arm_guest,&libdl_base,libdl_path,sizeof(libdl_path),&libdl_end)!=0){snprintf(detail,dcap,"libdl-base-not-found maps=%d libc=%s",g_hk_nmaps,libc_path);return -1;}
+    if(hk_find_base("libunity.so",0,&unity_base,unity_path,sizeof(unity_path),&unity_end)!=0){snprintf(detail,dcap,"libunity-base-not-found maps=%d libc=%s",g_hk_nmaps,libc_path);return -1;}
+    hk_find_base("libil2cpp.so",0,&il2cpp_base,il2cpp_path,sizeof(il2cpp_path),NULL);
     uint64_t off_clock=0, off_gtod=0, off_pth=0, off_gettid=0, off_malloc=0, off_free=0, off_mtx=0, off_dlopen=0;
-    hk_elf_sym(libc_path,"clock_gettime",&off_clock); hk_elf_sym(libc_path,"gettimeofday",&off_gtod); hk_elf_sym(libc_path,"pthread_getspecific",&off_pth); hk_elf_sym(libc_path,"gettid",&off_gettid); hk_elf_sym(libc_path,"malloc",&off_malloc); hk_elf_sym(libc_path,"free",&off_free); hk_elf_sym(libc_path,"pthread_mutex_lock",&off_mtx);
-    if(!off_dlopen&&hk_elf_sym(libdl_path,"dlopen",&off_dlopen)!=0){snprintf(detail,dcap,"dlopen-symbol-not-found %s",libdl_path);return -1;}
-    if(!off_clock&&!off_gtod&&!off_pth&&!off_gettid&&!off_malloc&&!off_free&&!off_mtx){snprintf(detail,dcap,"libc-symbols-not-found %s",libc_path);return -1;}
+    hk_elf_sym(libc_path,pid,libc_base,libc_end,"clock_gettime",&off_clock); hk_elf_sym(libc_path,pid,libc_base,libc_end,"gettimeofday",&off_gtod); hk_elf_sym(libc_path,pid,libc_base,libc_end,"pthread_getspecific",&off_pth); hk_elf_sym(libc_path,pid,libc_base,libc_end,"gettid",&off_gettid); hk_elf_sym(libc_path,pid,libc_base,libc_end,"malloc",&off_malloc); hk_elf_sym(libc_path,pid,libc_base,libc_end,"free",&off_free); hk_elf_sym(libc_path,pid,libc_base,libc_end,"pthread_mutex_lock",&off_mtx);
+    if(!off_dlopen&&hk_elf_sym(libdl_path,pid,libdl_base,libdl_end,"dlopen",&off_dlopen)!=0){snprintf(detail,dcap,"dlopen-symbol-not-found maps=%d path=%s",g_hk_nmaps,libdl_path);return -1;}
+    if(!off_clock&&!off_gtod&&!off_pth&&!off_gettid&&!off_malloc&&!off_free&&!off_mtx){snprintf(detail,dcap,"libc-symbols-not-found maps=%d path=%s (target must be AArch64 ELF)",g_hk_nmaps,libc_path);return -1;}
     uint64_t dlopen_addr=libdl_base+off_dlopen;
     char mempath[64]; snprintf(mempath,sizeof(mempath),"/proc/%d/mem",pid); memfd=open(mempath,O_RDWR); if(memfd<0){snprintf(detail,dcap,"open-mem-errno=%d",errno);return -1;}
     struct { uint64_t off; uint64_t addr; uint64_t got; const char* name; } cand[8]={{off_malloc,libc_base+off_malloc,0,"malloc"},{off_free,libc_base+off_free,0,"free"},{off_mtx,libc_base+off_mtx,0,"pthread_mutex_lock"},{off_pth,libc_base+off_pth,0,"pthread_getspecific"},{off_clock,libc_base+off_clock,0,"clock_gettime"},{off_gtod,libc_base+off_gtod,0,"gettimeofday"},{off_gettid,libc_base+off_gettid,0,"gettid"},{0,0,0,NULL}};
@@ -2057,7 +2088,7 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
         uint32_t branch=0x14000000u|((uint32_t)(delta/4)&0x03ffffffu);
         if(hk_pwrite_full(memfd,&branch,4,stub)!=0)continue;
         uint32_t rb=0; hk_pread_full(memfd,&rb,4,stub); if(rb!=branch){hk_pwrite_full(memfd,&orig_insn,4,stub);continue;}
-        char pong[512]={0}; rc=hk_ping_wait(pid,pong,sizeof(pong),1500);
+        char pong[512]={0}; rc=hk_ping_wait(pid,pong,sizeof(pong),3500);
         hk_pwrite_full(memfd,&orig_insn,4,stub);
         usleep(100000);
         if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,cand[c].name,sizeof(tried)-strlen(tried)-1);
@@ -2083,8 +2114,8 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
                 if(hk_pwrite_full(memfd,&branch,4,F)!=0)continue;
                 uint32_t rb=0; hk_pread_full(memfd,&rb,4,F); if(rb!=branch){hk_pwrite_full(memfd,&insn0,4,F);continue;}
                 char pong[512]={0};
-                if(e==0){ system("/system/bin/input keyevent 3 >/dev/null 2>&1"); rc=hk_ping_wait(pid,pong,sizeof(pong),2500); }
-                else rc=hk_ping_wait(pid,pong,sizeof(pong),1800);
+                if(e==0){ system("/system/bin/input keyevent 3 >/dev/null 2>&1"); rc=hk_ping_wait(pid,pong,sizeof(pong),5000); }
+                else rc=hk_ping_wait(pid,pong,sizeof(pong),3500);
                 uint32_t gseen=0; hk_pread_full(memfd,&gseen,4,guard);
                 hk_pwrite_full(memfd,&insn0,4,F); hk_pwrite_full(memfd,&zero,4,guard); usleep(100000);
                 if(e==0){ char pk[160]={0}; if(hk_pkg_of_pid(pid,pk,sizeof(pk))==0){ char mc[360]; snprintf(mc,sizeof(mc),"/system/bin/monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1",pk); system(mc); } sleep(1); }
@@ -2093,7 +2124,7 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
             }
         }
     }
-    snprintf(detail,dcap,"no-agent-pong cave=0x%llx tried-plt=%s",(unsigned long long)cave,tried);
+    int t_alive=0,t_mapped=0; hk_target_state(pid,&t_alive,&t_mapped); snprintf(detail,dcap,"no-agent-pong cave=0x%llx tried-plt=%s alive=%d mapped=%d",(unsigned long long)cave,tried,t_alive,t_mapped);
     free(img); close(memfd); return -1;
 }
 static int hk_poll(const char* target,unsigned long long since,int maxn,char* resp,size_t cap){

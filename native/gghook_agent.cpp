@@ -58,6 +58,8 @@ static std::atomic<unsigned long long> g_event_seq{0};
 static std::atomic<unsigned long long> g_hook_calls{0};
 static char g_req[256] = {0}, g_resp[256] = {0};
 static std::atomic<bool> g_ready{false};
+static std::atomic<int> g_sh_state{0}; // 0=initializing, 1=armed, 2=failed
+static std::atomic<int> g_sh_errno{-1};
 static char g_resp_buf[RESP_CAP];
 
 static unsigned long long mono_ns() {
@@ -285,8 +287,17 @@ static void handle_cmd(char *line) {
   if (!strcmp(line, "PING")) {
     int used = 0;
     for (int i = 0; i < MAX_HOOKS; ++i) if (g_hooks[i].used.load(std::memory_order_acquire)) used++;
-    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-4 hooks=%d events=%llu calls=%llu arming=shadowhook-upstream-2.0.1\n", getpid(), used,
-             (unsigned long long)g_event_seq.load(), (unsigned long long)g_hook_calls.load());
+    /* Agent worker initializes ShadowHook after dlopen returns. Let early PINGs wait
+     * briefly so helper injection returns only when arming is final. If it fails, PING
+     * still works and exposes the exact ShadowHook errno for diagnostics. */
+    int shst = g_sh_state.load(std::memory_order_acquire);
+    for (int i = 0; i < 1600 && shst == 0; ++i) { usleep(5000); shst = g_sh_state.load(std::memory_order_acquire); }
+    char arming[96];
+    if (shst == 1) snprintf(arming, sizeof(arming), "shadowhook-upstream-2.0.1");
+    else if (shst == 2) snprintf(arming, sizeof(arming), "shadowhook-init-failed-%d", g_sh_errno.load(std::memory_order_acquire));
+    else snprintf(arming, sizeof(arming), "initializing");
+    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-4 hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
+             (unsigned long long)g_event_seq.load(), (unsigned long long)g_hook_calls.load(), arming);
   } else if (sscanf(line, "INTERCEPT_SYM %159s %159s %159s", a, b, c) == 3) {
     install_intercept(nullptr, c, 1, a, b, resp, RESP_CAP);
   } else if (sscanf(line, "INTERCEPT %159s %159s", a, b) == 2) {
@@ -405,19 +416,29 @@ static void *server(void *) {
   return nullptr;
 }
 
+static void* shadowhook_worker(void*) {
+  /* The constructor runs under the target's dynamic-loader lock. Return from dlopen
+   * first, then arm ShadowHook on our own thread. */
+  usleep(20000);
+  int r = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
+  int e = shadowhook_get_errno();
+  LOGI("init pid=%d shadowhook=%d err=%d %s", getpid(), r, e, shadowhook_to_errmsg(e));
+  g_sh_errno.store(e, std::memory_order_release);
+  if (r == 0) { g_sh_state.store(1, std::memory_order_release); g_ready.store(true, std::memory_order_release); }
+  else g_sh_state.store(2, std::memory_order_release);
+  return nullptr;
+}
 __attribute__((constructor)) static void init() {
   char pkg[128]; lib_from_proc(pkg, sizeof(pkg));
   char dir[256]; snprintf(dir, sizeof(dir), "/data/user/0/%s/cache", pkg);
   snprintf(g_req, sizeof(g_req), "%s/.gghook_req", dir);
   snprintf(g_resp, sizeof(g_resp), "%s/.gghook_resp", dir);
-  int r = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
-  int e = shadowhook_get_errno();
-  LOGI("init pid=%d pkg=%s shadowhook=%d err=%d %s", getpid(), pkg, r, e, shadowhook_to_errmsg(e));
-  if (r != 0) return;
   int fd = open(g_req, O_WRONLY | O_CREAT, 0666); if (fd >= 0) close(fd);
   fd = open(g_resp, O_WRONLY | O_CREAT, 0666); if (fd >= 0) close(fd);
   chmod(g_req, 0666); chmod(g_resp, 0666);
-  g_ready.store(true);
   pthread_t th;
   if (pthread_create(&th, nullptr, server, nullptr) == 0) pthread_detach(th);
+  pthread_t ih;
+  if (pthread_create(&ih, nullptr, shadowhook_worker, nullptr) == 0) pthread_detach(ih);
+  else { g_sh_errno.store(SHADOWHOOK_ERRNO_INIT_TASK, std::memory_order_release); g_sh_state.store(2, std::memory_order_release); }
 }

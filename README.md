@@ -1,6 +1,6 @@
 # GG / RLGG IL2CPP Remote Engine
 
-> **当前发布 v1.2.1+**：release 附件 RLGG v61 / GG v90 内嵌纯 ARM64 通用动态 Hook 内核（ShadowHook v2.0.1），修复 v1.2.0 中 `INTERCEPT_SYM` 在两边均返回 `ERR bad-address` 的分发 Bug。函数级教程见 [`skills/gg-rlgg-il2cpp-remote-engine/SKILL.md` 第 9 节](skills/gg-rlgg-il2cpp-remote-engine/SKILL.md)。下方 README 保留的是不注入的旧版 IL2CPP 内存读取引擎说明；两套 helper 命令仍可共存于同一个 `.ggx_server`。
+> **当前发布 v1.2.2+**：release 附件 RLGG v66 / GG v95 内嵌纯 ARM64 通用动态 Hook 内核（ShadowHook v2.0.1），在 MuMu Houdini 与原生 ARM64 手机均通过真机自测。本版修复原生 Android 上的映射截断/删除路径兼容、APK 覆盖安装后旧 helper 不替换、以及 `dlopen` 构造阶段初始化 ShadowHook 的自锁问题；同时修复 v1.2.0 的 `INTERCEPT_SYM` 分发 Bug。手机自测脚本：`lua/GG_Hook_SelfTest.lua`；函数级教程见 [`skills/gg-rlgg-il2cpp-remote-engine/SKILL.md` 第 9 节](skills/gg-rlgg-il2cpp-remote-engine/SKILL.md)。下方 README 保留的是不注入的旧版 IL2CPP 内存读取引擎说明；两套 helper 命令仍可共存于同一个 `.ggx_server`。
 
 在 GG（GameGuardian）或 RLGG 中按**类名 / 字段名**读取、搜索、定位、修改 IL2CPP 字段。由独立的 **root helper 进程**直接读取目标进程的 `/proc/<pid>/mem`，不需要注入游戏、不修改游戏 SO、不向游戏目录写文件。
 

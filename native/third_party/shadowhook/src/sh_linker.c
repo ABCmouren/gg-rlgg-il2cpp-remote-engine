@@ -676,22 +676,13 @@ end:
 }
 
 int sh_linker_init(void) {
-  // only init for >= Android 5.0
-#ifdef SH_CONFIG_COMPATIBLE_WITH_ARM_ANDROID_4_X
-  int api_level = sh_util_get_api_level();
-  if (__predict_false(api_level < __ANDROID_API_L__)) return 0;
-#endif
-
-  // get linker's soinfo::call_constructors(), soinfo::call_destructors() and g_dl_mutex
-  sh_addr_info_t call_ctors_addr_info, call_dtors_addr_info;
-  pthread_mutex_t *g_dl_mutex;
-  // GGHook portability patch (MIT): translated ARM64 processes may expose a
-  // host-side linker instead of Android bionic soinfo symbols. Explicit-address
-  // hooks do not require constructor hooks, so continue without them.
-  if (0 != sh_linker_get_symbol_info(&call_ctors_addr_info, &call_dtors_addr_info, &g_dl_mutex)) return 0;
-
-  // hook soinfo::call_constructors() and soinfo::call_destructors()
-  return sh_linker_hook_call_ctors_dtors(&call_ctors_addr_info, &call_dtors_addr_info, g_dl_mutex);
+  // GGHook portability patch (MIT): this agent is loaded by dlopen from an external
+  // helper while the dynamic linker is inside its own load path. Installing
+  // ShadowHook's optional soinfo::call_constructors/destructors hooks here can
+  // deadlock on native Android (notably Android 15) and is not needed for explicit
+  // address/symbol hooks. The agent only hooks already-loaded ARM64 modules, so
+  // skip linker constructor instrumentation on every Android (native and Houdini).
+  return 0;
 }
 
 int sh_linker_register_dl_init_callback(shadowhook_dl_info_t pre, shadowhook_dl_info_t post, void *data) {

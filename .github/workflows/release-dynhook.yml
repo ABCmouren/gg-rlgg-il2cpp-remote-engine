@@ -17,7 +17,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      RELEASE_TAG: v1.2.1
+      RELEASE_TAG: v1.2.2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -46,13 +46,13 @@ jobs:
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           ZIPALIGN="$(find "$SDK/build-tools" -name zipalign -type f | sort -V | tail -1)"
           APKSIGNER="$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -1)"
-          python tools/package_apk.py --base release/v1.1.0/RLGG_Bridge_v57_net.apk --libs dist/lib --out out/RLGG_Bridge_v61_dynhook.apk --keystore keys/rlgg.keystore --ks-alias rlggbridge --ks-pass pass:android --key-pass pass:android --zipalign "$ZIPALIGN" --apksigner "$APKSIGNER"
-          python tools/package_apk.py --base release/v1.1.0/GG_Bridge_v86_net.apk --libs dist/lib --out out/GG_Bridge_v90_dynhook.apk --keystore keys/gg.keystore --ks-alias ggbridge --ks-pass pass:android --key-pass pass:android --zipalign "$ZIPALIGN" --apksigner "$APKSIGNER"
-          sha256sum out/*.apk native/dist/libgghook_agent.so build/ggx_helper_a64 dist/lib/arm64-v8a/libggx.so > out/SHA256SUMS_v1.2.1.txt
-          cat out/SHA256SUMS_v1.2.1.txt
+          python tools/package_apk.py --base release/v1.1.0/RLGG_Bridge_v57_net.apk --libs dist/lib --out out/RLGG_Bridge_v66_dynhook.apk --keystore keys/rlgg.keystore --ks-alias rlggbridge --ks-pass pass:android --key-pass pass:android --zipalign "$ZIPALIGN" --apksigner "$APKSIGNER"
+          python tools/package_apk.py --base release/v1.1.0/GG_Bridge_v86_net.apk --libs dist/lib --out out/GG_Bridge_v95_dynhook.apk --keystore keys/gg.keystore --ks-alias ggbridge --ks-pass pass:android --key-pass pass:android --zipalign "$ZIPALIGN" --apksigner "$APKSIGNER"
+          sha256sum out/*.apk lua/GG_Hook_SelfTest.lua native/dist/libgghook_agent.so build/ggx_helper_a64 dist/lib/arm64-v8a/libggx.so > out/SHA256SUMS_v1.2.2.txt
+          cat out/SHA256SUMS_v1.2.2.txt
       - name: Attach assets to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
-          gh release upload "$RELEASE_TAG" out/RLGG_Bridge_v61_dynhook.apk out/GG_Bridge_v90_dynhook.apk out/SHA256SUMS_v1.2.1.txt --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$RELEASE_TAG" out/RLGG_Bridge_v66_dynhook.apk out/GG_Bridge_v95_dynhook.apk lua/GG_Hook_SelfTest.lua out/SHA256SUMS_v1.2.2.txt --clobber --repo "$GITHUB_REPOSITORY"

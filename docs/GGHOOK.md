@@ -2,6 +2,15 @@
 
 > 函数级使用教程（两层命令、CLI/Lua 示例、返回格式、事件、ABI、卸载与排错）：见 `skills/gg-rlgg-il2cpp-remote-engine/SKILL.md` 第 9 节。
 
+## v1.2.2 通用 ARM64 修复（MuMu + 原生手机）
+
+- helper 的 `/proc/<pid>/maps` 容量从 2048 提高到 32768，并识别 `libc.so (deleted)` 及 `/proc/<pid>/map_files` 回退，修复原生 Android 映射较多或 APEX 删除映射时误报 `libc-base-not-found`。
+- `ggx_launch.c` 改为写临时 inode 后原子 `rename`，修复覆盖安装 APK 后旧 root helper 继续存活（`ETXTBSY` 写入失败）；新 helper 启动后终止旧 helper 并接管邮箱。
+- 原生 ARM64 的 `dlopen` 构造阶段不再二次 Hook linker 的 `soinfo::call_constructors/destructors`；agent 先启动邮箱服务，再在独立线程中完成 ShadowHook 初始化，修复 `alive=1 mapped=1` 但无 PONG 的初始化自锁。
+- agent 临时文件名带版本化长度前缀，避免旧失败映射与后续构建同名；若初始化失败，PONG 的 `arming=shadowhook-init-failed-<errno>` 可直接诊断。
+- 真机验证（Xiaomi / Android 15 原生 ARM64，`com.je.skgame`）：`HOOK_INJECT` 成功，`SELFTEST`/`SELFTEST_PROXY` 均 `result=42 calls=1`，`INTERCEPT_SYM`、地址式 `INTERCEPT`、`PROXY_SYM`、`PROXY_ADDR`、事件与全部卸载均 PASS。仅 `MODULES` 的旧测试断言把“原生系统 libc 路径不含 `/arm64/`”误判为失败，已修正 Lua 脚本。
+- MuMu Houdini 回归同样通过；同一个 AArch64 agent 在两种环境通用。
+
 ## v1.2.1 修复
 
 - v1.2.0 的 GG、RLGG 包共用同一份分发代码：`INTERCEPT_SYM` 被前面的 `INTERCEPT %s %s` 分支截获，返回 `ERR bad-address`。
