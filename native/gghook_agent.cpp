@@ -18,6 +18,9 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <atomic>
+#include <elf.h>
+#include <string>
+#include <vector>
 
 #define TAG "GGHookCore"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -254,6 +257,120 @@ extern "C" __attribute__((noinline, visibility("default"))) unsigned long long g
 }
 extern "C" __attribute__((visibility("default"))) int gghook_agent_ping() { return g_ready.load() ? 1 : 0; }
 
+// ---------------- IL2CPP runtime invoke bridge ----------------
+struct I2Api {
+  void* handle = nullptr; bool ready = false; uintptr_t unity_base = 0; std::string build_id; std::string hot_image; void* domain = nullptr;
+  void* (*domain_get)() = nullptr;
+  const void** (*domain_get_assemblies)(void*, size_t*) = nullptr;
+  void* (*assembly_get_image)(const void*) = nullptr;
+  const char* (*image_get_name)(void*) = nullptr;
+  void* (*class_from_name)(void*, const char*, const char*) = nullptr;
+  const void* (*class_get_method_from_name)(void*, const char*, int) = nullptr;
+  void* (*thread_current)() = nullptr;
+  void* (*thread_attach)(void*) = nullptr;
+  void* (*object_unbox)(void*) = nullptr;
+  void* (*runtime_invoke)(const void*, void*, void**, void**) = nullptr;
+  std::vector<void*> images;
+};
+static I2Api g_i2;
+static const char kI2UnityBuildId[] = "44ebbda3d2c4b083d56f39d1f48ae792e09ad207";
+struct I2Slot { const char* name; uintptr_t rva; };
+static const I2Slot kI2Slots[] = {
+  {"il2cpp_domain_get",0x185e410},{"il2cpp_domain_get_assemblies",0x185e420},{"il2cpp_assembly_get_image",0x185e278},
+  {"il2cpp_image_get_name",0x185e830},{"il2cpp_class_from_name",0x185e2c8},{"il2cpp_class_get_method_from_name",0x185e320},
+  {"il2cpp_thread_current",0x185e760},{"il2cpp_thread_attach",0x185e768},{"il2cpp_object_unbox",0x185e6a8},
+  {"il2cpp_runtime_invoke",0x185e6f0}
+};
+static void i2_find_unity() {
+  g_i2.build_id.clear();
+  dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) -> int {
+    if (!info->dlpi_name) return 0;
+    std::string n = info->dlpi_name;
+    if (n.size() < 11 || n.substr(n.size() - 11) != "libunity.so") return 0;
+    g_i2.unity_base = (uintptr_t)info->dlpi_addr;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+      auto& ph = info->dlpi_phdr[i];
+      if (ph.p_type != PT_NOTE || ph.p_memsz > 65536) continue;
+      auto* s = (const uint8_t*)(info->dlpi_addr + ph.p_vaddr); size_t c = 0;
+      while (c + sizeof(Elf64_Nhdr) <= ph.p_memsz) {
+        Elf64_Nhdr no; memcpy(&no, s + c, sizeof(no)); c += sizeof(no);
+        size_t names = (no.n_namesz + 3) & ~3u, desc = (no.n_descsz + 3) & ~3u;
+        if (names > ph.p_memsz - c || desc > ph.p_memsz - c - names) break;
+        if (no.n_type == NT_GNU_BUILD_ID && no.n_namesz == 4 && !memcmp(s + c, "GNU", 4)) {
+          for (unsigned j = 0; j < no.n_descsz; j++) { char b[3]; snprintf(b, 3, "%02x", s[c + names + j]); g_i2.build_id += b; }
+          return 1;
+        }
+        c += names + desc;
+      }
+    }
+    return 1;
+  }, nullptr);
+}
+static bool i2_is_exec(uintptr_t a) {
+  FILE* f = fopen("/proc/self/maps", "r"); if (!f) return false;
+  char line[512]; bool ok = false;
+  while (fgets(line, sizeof(line), f)) {
+    unsigned long long s = 0, e = 0; char perms[8] = {0};
+    if (sscanf(line, "%llx-%llx %7s", &s, &e, perms) != 3) continue;
+    if (a < s || a >= e) continue;
+    if (perms[2] == 'x') { ok = true; break; }
+    if (perms[0] == 'r' && (strstr(line, "/arm64/") || strstr(line, "/arm/") || strstr(line, "libil2cpp.so") || strstr(line, "libunity.so"))) { ok = true; break; }
+  }
+  fclose(f); return ok;
+}
+static void* i2_api_sym(const char* name) {
+  if (g_i2.unity_base && g_i2.build_id == kI2UnityBuildId) {
+    for (auto& s : kI2Slots) if (!strcmp(s.name, name)) {
+      void* p = nullptr; memcpy(&p, (void*)(g_i2.unity_base + s.rva), 8);
+      if (p && i2_is_exec((uintptr_t)p)) return p;
+      return nullptr;
+    }
+  }
+  return shadowhook_dlsym(g_i2.handle, name);
+}
+template<class T> static T i2_bind(T& out, const char* name) { out = (T)i2_api_sym(name); return out; }
+#define I2BIND(field,name) i2_bind(g_i2.field,"il2cpp_" name)
+static void i2_refresh_images() {
+  g_i2.images.clear(); g_i2.hot_image.clear();
+  if (!g_i2.domain || !g_i2.domain_get_assemblies || !g_i2.assembly_get_image) return;
+  size_t n = 0; const void** arr = g_i2.domain_get_assemblies(g_i2.domain, &n);
+  if (!arr || n > 1024) n = n > 1024 ? 1024 : n;
+  for (size_t i = 0; i < n; i++) {
+    void* img = g_i2.assembly_get_image(arr[i]); if (!img) continue;
+    g_i2.images.push_back(img);
+    const char* nm = g_i2.image_get_name ? g_i2.image_get_name(img) : nullptr;
+    if (nm && g_i2.class_from_name && g_i2.hot_image.empty() && strstr(nm, "UpdateScript_") && g_i2.class_from_name(img, "", "ModulesManager")) g_i2.hot_image = nm;
+  }
+}
+static bool i2_ensure() {
+  if (g_i2.ready) return true;
+  i2_find_unity();
+  if (!g_i2.handle) g_i2.handle = shadowhook_dlopen("libil2cpp.so");
+  if (!g_i2.handle && g_i2.build_id != kI2UnityBuildId) return false;
+  I2BIND(domain_get,"domain_get"); I2BIND(domain_get_assemblies,"domain_get_assemblies"); I2BIND(assembly_get_image,"assembly_get_image");
+  I2BIND(image_get_name,"image_get_name"); I2BIND(class_from_name,"class_from_name"); I2BIND(class_get_method_from_name,"class_get_method_from_name");
+  I2BIND(thread_current,"thread_current"); I2BIND(thread_attach,"thread_attach"); I2BIND(object_unbox,"object_unbox");
+  I2BIND(runtime_invoke,"runtime_invoke");
+  if (!g_i2.domain_get || !g_i2.domain_get_assemblies || !g_i2.assembly_get_image || !g_i2.image_get_name || !g_i2.class_from_name || !g_i2.class_get_method_from_name || !g_i2.runtime_invoke) return false;
+  g_i2.domain = g_i2.domain_get(); if (!g_i2.domain) return false;
+  if (g_i2.thread_current && !g_i2.thread_current() && g_i2.thread_attach) g_i2.thread_attach(g_i2.domain);
+  i2_refresh_images(); g_i2.ready = true;
+  LOGI("il2cpp invoke api ready build=%s images=%zu hot=%s runtime_invoke=%p", g_i2.build_id.c_str(), g_i2.images.size(), g_i2.hot_image.c_str(), g_i2.runtime_invoke);
+  return true;
+}
+static void* i2_find_class(const char* name) {
+  if (!i2_ensure()) return nullptr;
+  i2_refresh_images();
+  if (!g_i2.hot_image.empty()) {
+    for (void* im : g_i2.images) {
+      const char* nm = g_i2.image_get_name(im); if (nm && g_i2.hot_image == nm) { void* k = g_i2.class_from_name(im, "", name); if (k) return k; }
+    }
+  }
+  for (void* im : g_i2.images) { void* k = g_i2.class_from_name(im, "", name); if (k) return k; }
+  return nullptr;
+}
+#undef I2BIND
+
 struct ModuleList { char *buf; int used; int cap; int count; };
 static int module_cb(struct dl_phdr_info *info, size_t, void *data) {
   ModuleList *m = (ModuleList *)data;
@@ -393,6 +510,61 @@ static void handle_cmd(char *line) {
       s->stub = shadowhook_hook_func_addr((void *)gghook_selftest_proxy_fn, g_proxy_fns[0], &orig);
       if (!s->stub || !orig) { int err = shadowhook_get_errno(); if (s->stub) shadowhook_unhook(s->stub); release_slot(s); snprintf(resp, RESP_CAP, "ERR selftest-proxy code=%d msg=%s\n", err, shadowhook_to_errmsg(err)); }
       else { unsigned long long v = gghook_selftest_proxy_fn(40, 2); unsigned long long calls = s->calls.load(); shadowhook_unhook(s->stub); release_slot(s); snprintf(resp, RESP_CAP, "OK result=%llu calls=%llu\n", v, calls); }
+    }
+  } else if (!strcmp(line, "IL2CPP_STATUS")) {
+    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api build=%s handle=%p hot=%s domain=%p get=%p asm=%p image_name=%p class=%p method=%p thr_cur=%p thr_att=%p rinvoke=%p unbox=%p\n", g_i2.build_id.c_str(), g_i2.handle, g_i2.hot_image.c_str(), g_i2.domain, g_i2.domain_get, g_i2.domain_get_assemblies, g_i2.assembly_get_image, g_i2.image_get_name, g_i2.class_from_name, g_i2.class_get_method_from_name, g_i2.thread_current, g_i2.thread_attach, g_i2.runtime_invoke, g_i2.object_unbox);
+    else {
+      void* ke = i2_find_class("NewEscapeKillAbility");
+      void* kb = i2_find_class("BaseNewAbility");
+      const void* mr = (kb && g_i2.class_get_method_from_name) ? g_i2.class_get_method_from_name(kb, "ReqUseAbility", 0) : nullptr;
+      const void* mg = (kb && g_i2.class_get_method_from_name) ? g_i2.class_get_method_from_name(kb, "get_AbilityType", 0) : nullptr;
+      snprintf(resp, RESP_CAP, "OK il2cpp=1 build=%s hot=%s images=%zu runtime_invoke=%p escClass=%p baseClass=%p reqMethod=%p getter=%p\n",
+               g_i2.build_id.c_str(), g_i2.hot_image.c_str(), g_i2.images.size(), g_i2.runtime_invoke, ke, kb, mr, mg);
+    }
+  } else if (sscanf(line, "IL2CPP_TEST %159s", a) == 1) {
+    uint64_t obj = strtoull(a, nullptr, 16);
+    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api\n");
+    else {
+      void* ke = i2_find_class("NewEscapeKillAbility");
+      void* kb = i2_find_class("BaseNewAbility");
+      const void* mg = kb ? g_i2.class_get_method_from_name(kb, "get_AbilityType", 0) : nullptr;
+      if (!mg && ke) mg = g_i2.class_get_method_from_name(ke, "get_AbilityType", 0);
+      uint64_t klass = 0;
+      if (obj > 0x10000) memcpy(&klass, (void*)(uintptr_t)obj, 8);
+      if (!ke || !mg) snprintf(resp, RESP_CAP, "ERR method esc=%p base=%p getter=%p\n", ke, kb, mg);
+      else if (klass != (uint64_t)(uintptr_t)ke) snprintf(resp, RESP_CAP, "ERR class obj=%llx want=%p got=%llx\n", (unsigned long long)obj, ke, (unsigned long long)klass);
+      else {
+        void* exc = nullptr;
+        void* ret = g_i2.runtime_invoke(mg, (void*)(uintptr_t)obj, nullptr, &exc);
+        int val = 0;
+        if (ret && g_i2.object_unbox) { void* up = g_i2.object_unbox(ret); if (up) memcpy(&val, up, 4); }
+        snprintf(resp, RESP_CAP, "OK invoked obj=%llx ret=%p exc=%p value=%d\n", (unsigned long long)obj, ret, exc, val);
+      }
+    }
+  } else if (sscanf(line, "FISH_CALL %159s %159s %u", a, b, &uid) == 3) {
+    uint64_t obj = strtoull(a, nullptr, 16), target = strtoull(b, nullptr, 16);
+    unsigned off = uid;
+    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api\n");
+    else {
+      void* ke = i2_find_class("NewEscapeKillAbility");
+      void* kb = i2_find_class("BaseNewAbility");
+      const void* mr = kb ? g_i2.class_get_method_from_name(kb, "ReqUseAbility", 0) : nullptr;
+      if (!mr && ke) mr = g_i2.class_get_method_from_name(ke, "ReqUseAbility", 0);
+      uint64_t klass = 0;
+      if (obj > 0x10000) memcpy(&klass, (void*)(uintptr_t)obj, 8);
+      if (!ke || !mr) snprintf(resp, RESP_CAP, "ERR method esc=%p base=%p req=%p\n", ke, kb, mr);
+      else if (klass != (uint64_t)(uintptr_t)ke) snprintf(resp, RESP_CAP, "ERR class obj=%llx want=%p got=%llx\n", (unsigned long long)obj, ke, (unsigned long long)klass);
+      else if (off < 0x20 || off > 0x1000 || target == 0) snprintf(resp, RESP_CAP, "ERR args off=%u target=%llx\n", off, (unsigned long long)target);
+      else {
+        uint64_t old = 0, val = target;
+        memcpy(&old, (void*)(uintptr_t)(obj + off), 8);
+        memcpy((void*)(uintptr_t)(obj + off), &val, 8);
+        void* exc = nullptr;
+        void* ret = g_i2.runtime_invoke(mr, (void*)(uintptr_t)obj, nullptr, &exc);
+        memcpy((void*)(uintptr_t)(obj + off), &old, 8);
+        if (exc) snprintf(resp, RESP_CAP, "ERR exception exc=%p obj=%llx target=%llx old=%llx\n", exc, (unsigned long long)obj, (unsigned long long)target, (unsigned long long)old);
+        else snprintf(resp, RESP_CAP, "OK invoked obj=%llx target=%llx old=%llx ret=%p\n", (unsigned long long)obj, (unsigned long long)target, (unsigned long long)old, ret);
+      }
     }
   } else {
     snprintf(resp, RESP_CAP, "ERR cmd\n");
