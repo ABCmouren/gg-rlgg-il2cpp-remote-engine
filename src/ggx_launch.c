@@ -363,13 +363,20 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
      * suffix are involved. */
     snprintf(cmd, sizeof(cmd), "exec '%s' %s %d '%s'", helper, role, g_host_uid, helper);
     const char* su = find_su();
+    char uidstr[24]; snprintf(uidstr, sizeof(uidstr), "%d", g_host_uid);
     pid_t ch = fork();
     if (ch == 0) {
-        if (su) execl(su, "su", "-c", cmd, (char*)0);
-        else execlp("su", "su", "-c", cmd, (char*)0);
+        if (su) {
+            execl(su, "su", "-c", cmd, (char*)0);
+            /* su exists but cannot be executed: fall through to same-UID launch. */
+        }
+        /* Rootless virtual/container frameworks run host and guest under the same
+         * real UID.  Executing the helper directly still lets it serve the abstract
+         * helper socket and open same-UID targets when SELinux/ptrace permits it. */
+        execl(helper, helper, role, uidstr, helper, (char*)0);
         _exit(127);
     }
-    __android_log_print(ANDROID_LOG_INFO, TAG, "launch role=%s pkg=%s uid=%d helper_bytes=%u su=%s fork=%d mailbox=@ggx_%d", role, cmdbuf, g_host_uid, ggx_helper_elf_len, su ? su : "PATH", (int)ch, g_host_uid);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "launch role=%s pkg=%s uid=%d helper_bytes=%u su=%s mode=%s fork=%d mailbox=@ggx_%d", role, cmdbuf, g_host_uid, ggx_helper_elf_len, su ? su : "none", su ? "su" : "direct-uid", (int)ch, g_host_uid);
     register_host_natives(env, cmdbuf);
     if (strcmp(role, "gg") == 0) start_lua_bridge(env);
     return JNI_VERSION_1_6;

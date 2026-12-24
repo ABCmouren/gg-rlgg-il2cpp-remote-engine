@@ -50,6 +50,15 @@ struct HookSlot {
   std::atomic<unsigned long long> drop_mask;
   std::atomic<unsigned long long> drop_ret;
   std::atomic<unsigned long long> drop_hits;
+  /* Inbound receive filter (used with a proxy on libUdpRecv-style functions).
+   * After the original recv succeeds, optionally drop whole packets or strip
+   * entries whose scene id equals rx_scene from batch movement messages. */
+  std::atomic<int> rx_on;
+  std::atomic<unsigned> rx_mod;
+  std::atomic<unsigned> rx_batch;
+  std::atomic<unsigned> rx_single;
+  std::atomic<unsigned> rx_scene;
+  std::atomic<unsigned long long> rx_dropped;
 };
 
 struct Event {
@@ -133,6 +142,101 @@ static void pre_interceptor(shadowhook_cpu_context_t *c, void *data) {
   if (s && s->used.load(std::memory_order_acquire)) publish_pre(s, c);
 }
 
+/* Minimal protobuf wire helpers for inbound movement packet filtering. */
+static int pb_read_varint(const unsigned char *b, size_t len, size_t *pos, uint64_t *out) {
+  uint64_t v = 0; unsigned shift = 0;
+  while (*pos < len && shift <= 63) {
+    unsigned char c = b[(*pos)++];
+    v |= (uint64_t)(c & 0x7f) << shift;
+    if (c < 0x80) { *out = v; return 1; }
+    shift += 7;
+  }
+  return 0;
+}
+static int pb_skip_value(const unsigned char *b, size_t len, size_t *pos, int wire) {
+  uint64_t v = 0;
+  if (wire == 0) return pb_read_varint(b, len, pos, &v);
+  if (wire == 1) { if (*pos + 8 > len) return 0; *pos += 8; return 1; }
+  if (wire == 2) { if (!pb_read_varint(b, len, pos, &v) || v > len - *pos) return 0; *pos += (size_t)v; return 1; }
+  if (wire == 5) { if (*pos + 4 > len) return 0; *pos += 4; return 1; }
+  return 0;
+}
+static int pb_msgmove_info(const unsigned char *b, size_t len, uint32_t *scene, int *is_teleport) {
+  size_t pos = 0;
+  int got_scene = 0;
+  *is_teleport = 0;
+  while (pos < len) {
+    uint64_t tag = 0;
+    if (!pb_read_varint(b, len, &pos, &tag)) return 0;
+    unsigned field = (unsigned)(tag >> 3), wire = (unsigned)(tag & 7);
+    if (wire == 0) {
+      uint64_t v = 0;
+      if (!pb_read_varint(b, len, &pos, &v)) return 0;
+      if (field == 1) { *scene = (uint32_t)v; got_scene = 1; }
+      else if (field == 5) { *is_teleport = (v != 0); }
+    } else if (!pb_skip_value(b, len, &pos, wire)) return 0;
+  }
+  return got_scene;
+}
+/* Rewrite a MsgGCBatchMove packet in place, removing ALL self entries
+ * (both ordinary echoes and IsTeleport corrections). Lua keeps lastNetPos in
+ * sync locally while blocking, so dropping normal echoes no longer slows the
+ * player. Other players' moves are preserved. */
+static int pb_strip_self_batch(unsigned char *buf, size_t total, uint32_t self_scene) {
+  if (total < 4 || total > 262144) return -1;
+  size_t r = 4, w = 4;
+  while (r < total) {
+    size_t start = r; uint64_t tag = 0;
+    if (!pb_read_varint(buf, total, &r, &tag)) return -1;
+    unsigned field = (unsigned)(tag >> 3), wire = (unsigned)(tag & 7);
+    if (wire == 2) {
+      uint64_t flen = 0;
+      if (!pb_read_varint(buf, total, &r, &flen) || flen > total - r) return -1;
+      size_t data_start = r; r += (size_t)flen;
+      if (field == 1) {
+        uint32_t sc = 0; int tele = 0;
+        if (pb_msgmove_info(buf + data_start, (size_t)flen, &sc, &tele) && sc == self_scene) continue;
+      }
+    } else {
+      if (!pb_skip_value(buf, total, &r, (int)wire)) return -1;
+    }
+    size_t n = r - start;
+    if (w != start) memmove(buf + w, buf + start, n);
+    w += n;
+  }
+  return (int)w;
+}
+static int rx_post_filter(HookSlot *s, unsigned long long ret, const unsigned long long args[8]) {
+  if (!s || !s->rx_on.load(std::memory_order_acquire) || ret != 0) return 0;
+  if (args[1] < 0x10000ULL || args[2] < 0x10000ULL) return 0;
+  unsigned char *buf = (unsigned char *)(uintptr_t)args[1];
+  unsigned *plen = (unsigned *)(uintptr_t)args[2];
+  if (!buf || !plen) return 0;
+  unsigned len = *plen;
+  if (len < 4 || len > 262144) return 0;
+  unsigned mod = ((unsigned)buf[0] << 8) | buf[1];
+  unsigned cmd = ((unsigned)buf[2] << 8) | buf[3];
+  if (mod != s->rx_mod.load(std::memory_order_relaxed)) return 0;
+  uint32_t self_scene = (uint32_t)s->rx_scene.load(std::memory_order_relaxed);
+  if (cmd == s->rx_single.load(std::memory_order_relaxed)) {
+    uint32_t sc = 0; int tele = 0;
+    if (pb_msgmove_info(buf + 4, len - 4, &sc, &tele) && sc == self_scene) {
+      s->rx_dropped.fetch_add(1, std::memory_order_relaxed);
+      return 1; /* consume next datagram instead of returning this one */
+    }
+  } else if (cmd == s->rx_batch.load(std::memory_order_relaxed)) {
+    int nl = pb_strip_self_batch(buf, len, self_scene);
+    if (nl >= 4) {
+      if ((unsigned)nl != len) {
+        s->rx_dropped.fetch_add(1, std::memory_order_relaxed);
+        if (nl <= 4) return 1; /* all entries were self moves: consume whole datagram */
+        *plen = (unsigned)nl;
+      }
+    }
+  }
+  return 0;
+}
+
 // Generic native proxy for integer/pointer-ABI functions up to 8 arguments.
 // Returning unsigned long long also covers void and smaller integer returns (low bits).
 #define DEFINE_PROXY(N) \
@@ -157,7 +261,11 @@ static void pre_interceptor(shadowhook_cpu_context_t *c, void *data) {
         } \
       } \
     } \
-    unsigned long long ret = (unsigned long long)SHADOWHOOK_CALL_PREV(proxy_##N, a0, a1, a2, a3, a4, a5, a6, a7); \
+    unsigned long long ret = 0; \
+    for (int pass_ = 0; pass_ < 64; ++pass_) { \
+      ret = (unsigned long long)SHADOWHOOK_CALL_PREV(proxy_##N, a0, a1, a2, a3, a4, a5, a6, a7); \
+      if (!rx_post_filter(s, ret, args)) break; \
+    } \
     publish_proxy(s, ts, args, ret); \
     return ret; \
   }
@@ -179,6 +287,12 @@ static HookSlot *alloc_slot(int proxy) {
       g_hooks[i].calls.store(0, std::memory_order_relaxed);
       g_hooks[i].drop_on.store(0, std::memory_order_relaxed);
       g_hooks[i].drop_hits.store(0, std::memory_order_relaxed);
+      g_hooks[i].rx_on.store(0, std::memory_order_relaxed);
+      g_hooks[i].rx_mod.store(0, std::memory_order_relaxed);
+      g_hooks[i].rx_batch.store(0, std::memory_order_relaxed);
+      g_hooks[i].rx_single.store(0, std::memory_order_relaxed);
+      g_hooks[i].rx_scene.store(0, std::memory_order_relaxed);
+      g_hooks[i].rx_dropped.store(0, std::memory_order_relaxed);
       g_hooks[i].id = (unsigned)i + 1;
       g_hooks[i].kind = proxy ? KIND_PROXY : KIND_INTERCEPT;
       g_hooks[i].target = nullptr;
@@ -193,6 +307,7 @@ static HookSlot *alloc_slot(int proxy) {
 static void release_slot(HookSlot *s) {
   if (!s) return;
   s->drop_on.store(0, std::memory_order_release);
+  s->rx_on.store(0, std::memory_order_release);
   s->stub = nullptr;
   s->target = nullptr;
   s->label[0] = 0;
@@ -447,7 +562,7 @@ static void handle_cmd(char *line) {
     if (shst == 1) snprintf(arming, sizeof(arming), "shadowhook-upstream-2.0.1");
     else if (shst == 2) snprintf(arming, sizeof(arming), "shadowhook-init-failed-%d", g_sh_errno.load(std::memory_order_acquire));
     else snprintf(arming, sizeof(arming), "initializing");
-    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-4 hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
+    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-8-unityobj hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
              (unsigned long long)g_event_seq.load(), (unsigned long long)g_hook_calls.load(), arming);
   } else if (sscanf(line, "INTERCEPT_SYM %159s %159s %159s", a, b, c) == 3) {
     install_intercept(nullptr, c, 1, a, b, resp, RESP_CAP);
@@ -489,6 +604,42 @@ static void handle_cmd(char *line) {
         }
       } else snprintf(resp, RESP_CAP, "ERR proxy-drop-args\n");
     }
+  } else if (strncmp(line, "PROXY_RX_MOVE ", 14) == 0) {
+    unsigned id = 0; char arg[32] = {0};
+    int n = sscanf(line, "PROXY_RX_MOVE %u %31s", &id, arg);
+    if (id < 1 || id > MAX_PROXY_SLOTS) snprintf(resp, RESP_CAP, "ERR rx-filter-id\n");
+    else {
+      HookSlot *s = &g_hooks[id - 1];
+      if (!s->used.load(std::memory_order_acquire) || s->kind != KIND_PROXY) snprintf(resp, RESP_CAP, "ERR not-proxy\n");
+      else if (n == 2 && !strcmp(arg, "OFF")) {
+        s->rx_on.store(0, std::memory_order_release);
+        snprintf(resp, RESP_CAP, "OK rx-move id=%u OFF dropped=%llu\n", id, (unsigned long long)s->rx_dropped.load());
+      } else {
+        unsigned mv = 0, mb = 0, ms = 0, sc = 0;
+        int got = sscanf(line, "PROXY_RX_MOVE %u %u %u %u %u", &id, &mv, &mb, &ms, &sc);
+        if (got < 5) { snprintf(resp, RESP_CAP, "ERR rx-move-args\n"); }
+        else {
+        if (!mv || !mb || !ms || !sc) snprintf(resp, RESP_CAP, "ERR rx-move-args\n");
+        else {
+          s->rx_mod.store(mv, std::memory_order_relaxed);
+          s->rx_batch.store(mb, std::memory_order_relaxed);
+          s->rx_single.store(ms, std::memory_order_relaxed);
+          s->rx_scene.store(sc, std::memory_order_relaxed);
+          s->rx_dropped.store(0, std::memory_order_relaxed);
+          s->rx_on.store(1, std::memory_order_release);
+          snprintf(resp, RESP_CAP, "OK rx-move id=%u module=%u batch=%u single=%u scene=%u\n", id, mv, mb, ms, sc);
+        }
+        }
+      }
+    }
+  } else if (strncmp(line, "PROXY_RX_STATS ", 15) == 0) {
+    unsigned id = 0;
+    if (sscanf(line, "PROXY_RX_STATS %u", &id) == 1 && id >= 1 && id <= MAX_PROXY_SLOTS) {
+      HookSlot *s = &g_hooks[id - 1];
+      if (s->used.load(std::memory_order_acquire) && s->kind == KIND_PROXY) {
+        snprintf(resp, RESP_CAP, "OK rx-stats id=%u on=%d dropped=%llu calls=%llu scene=%u\n", id, s->rx_on.load(std::memory_order_relaxed) ? 1 : 0, (unsigned long long)s->rx_dropped.load(std::memory_order_relaxed), (unsigned long long)s->calls.load(std::memory_order_relaxed), s->rx_scene.load(std::memory_order_relaxed));
+      } else snprintf(resp, RESP_CAP, "ERR not-proxy\n");
+    } else snprintf(resp, RESP_CAP, "ERR rx-stats-args\n");
   } else if (sscanf(line, "RESOLVE %159s %159s", a, b) == 2) {
     void *h = shadowhook_dlopen(a);
     void *p = h ? shadowhook_dlsym(h, b) : nullptr;
@@ -630,30 +781,33 @@ static void handle_cmd(char *line) {
     }
   } else if (strncmp(line, "IL2CPP_CALL ", 12) == 0) {
     /* Generic IL2CPP runtime_invoke helper: no game class/method names are
-     * embedded here. Callers pass class/method/argc and up to two raw argument
-     * blobs in hex. This is used for read-only queries such as collision tests. */
-    char clsname[128] = {0}, mname[128] = {0}, objhex[40] = {0}, h0[129] = {0}, h1[129] = {0};
+     * embedded here. Callers pass class/method/argc and up to four raw argument
+     * blobs in hex. This is used for read-only engine queries such as Unity Physics. */
+    char clsname[128] = {0}, mname[128] = {0}, objhex[40] = {0}, h[4][129] = {{0}};
     int argc = 0;
-    int nf = sscanf(line, "IL2CPP_CALL %127s %127s %d %39s %128s %128s", clsname, mname, &argc, objhex, h0, h1);
-    if (nf < 5 || argc < 0 || argc > 2 || !i2_ensure()) {
+    int nf = sscanf(line, "IL2CPP_CALL %127s %127s %d %39s %128s %128s %128s %128s", clsname, mname, &argc, objhex, h[0], h[1], h[2], h[3]);
+    if (nf < 4 + argc || argc < 0 || argc > 4 || !i2_ensure()) {
       snprintf(resp, RESP_CAP, "ERR il2cpp-call parse/init argc=%d nf=%d\n", argc, nf);
     } else {
-      void* cls = i2_find_class(clsname);
+      uint64_t obj = strtoull(objhex, nullptr, 16);
+      void* cls = nullptr;
+      if (!strcmp(clsname, "@obj")) {
+        if (obj > 0x10000) memcpy(&cls, (void*)(uintptr_t)obj, 8);
+      } else cls = i2_find_class(clsname);
       const void* method = cls ? g_i2.class_get_method_from_name(cls, mname, argc) : nullptr;
       if (!cls || !method) {
         snprintf(resp, RESP_CAP, "ERR il2cpp-call method cls=%p method=%p argc=%d\n", cls, method, argc);
       } else {
-        unsigned char abuf[2][64];
-        int alen[2] = {0, 0};
+        unsigned char abuf[4][64];
+        int alen[4] = {0, 0, 0, 0};
         int bad = 0;
-        const char* hs[2] = {h0, h1};
         for (int ai = 0; ai < argc; ++ai) {
-          if (!strcmp(hs[ai], "-") || !hs[ai][0]) { bad = 1; break; }
-          size_t hl = strlen(hs[ai]);
+          if (!strcmp(h[ai], "-") || !h[ai][0]) { bad = 1; break; }
+          size_t hl = strlen(h[ai]);
           if ((hl & 1) || hl > sizeof(abuf[ai]) * 2) { bad = 1; break; }
           alen[ai] = (int)(hl / 2);
           for (int j = 0; j < alen[ai]; ++j) {
-            char bb[3] = {hs[ai][j * 2], hs[ai][j * 2 + 1], 0};
+            char bb[3] = {h[ai][j * 2], h[ai][j * 2 + 1], 0};
             char* ep = nullptr; long v = strtol(bb, &ep, 16);
             if (!ep || *ep) { bad = 1; break; }
             abuf[ai][j] = (unsigned char)v;
@@ -662,10 +816,8 @@ static void handle_cmd(char *line) {
         }
         if (bad) snprintf(resp, RESP_CAP, "ERR il2cpp-call arg-hex argc=%d\n", argc);
         else {
-          uint64_t obj = strtoull(objhex, nullptr, 16);
-          void* params[2] = {nullptr, nullptr};
-          if (argc > 0) params[0] = abuf[0];
-          if (argc > 1) params[1] = abuf[1];
+          void* params[4] = {nullptr, nullptr, nullptr, nullptr};
+          for (int pi = 0; pi < argc; ++pi) params[pi] = abuf[pi];
           void* exc = nullptr;
           void* ret = g_i2.runtime_invoke(method, (void*)(uintptr_t)obj, argc ? params : nullptr, &exc);
           char unboxhex[65] = "-";

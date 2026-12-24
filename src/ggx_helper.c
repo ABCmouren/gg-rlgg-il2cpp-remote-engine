@@ -37,6 +37,7 @@
 static char g_role[8] = "gg";
 static int g_host_uid = 0;
 static int g_mailbox_fd = -1;
+static char g_helper_dir[256] = "";
 #define GGX_SOCK_PREFIX_HELPER "ggx_"
 #define GGX_SOCK_PREFIX_AGENT  "gghook_"
 
@@ -2019,14 +2020,24 @@ static int hk_cache_of_pid(int pid,char* out,size_t cap){
     snprintf(out,cap,"/data/data/%s/cache",pkg); return access(out,F_OK)==0?0:-1;
 }
 static int hk_write_agent_file(int pid,char* path,size_t pcap){
-    char cache[256]; if(hk_cache_of_pid(pid,cache,sizeof(cache))!=0)return -1;
+    char cache[256]; int have_target_cache = (hk_cache_of_pid(pid,cache,sizeof(cache))==0);
+    if(!have_target_cache && g_helper_dir[0]) snprintf(cache,sizeof(cache),"%s",g_helper_dir);
+    if(!have_target_cache && !g_helper_dir[0]) return -1;
     /* Unique path per agent binary. Android bionic deduplicates dlopen by path/soname,
      * so a failed/stale agent mapped by an earlier build must not shadow this build. */
     snprintf(path,pcap,"%s/.gghook_agent_n%x_%d.so",cache,g_gghook_agent_elf_len,pid);
     struct stat st; int uid=0,gid=0;
     char procp[64]; snprintf(procp,sizeof(procp),"/proc/%d",pid); if(stat(procp,&st)==0){uid=st.st_uid;gid=st.st_gid;}
     char ctx[256]; ssize_t cl=getxattr(cache,"security.selinux",ctx,sizeof(ctx)-1); if(cl>0)ctx[cl]=0; else ctx[0]=0;
-    int fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0755); if(fd<0)return -1;
+    int fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0755);
+    if(fd<0 && have_target_cache && g_helper_dir[0] && strcmp(cache,g_helper_dir)!=0){
+        /* Rootless framework: guest data dir may be virtualized. The helper's own
+         * app-private cache is readable by the target when both share the host UID. */
+        snprintf(cache,sizeof(cache),"%s",g_helper_dir);
+        snprintf(path,pcap,"%s/.gghook_agent_n%x_%d.so",cache,g_gghook_agent_elf_len,pid);
+        fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0755);
+    }
+    if(fd<0)return -1;
     size_t off=0; while(off<g_gghook_agent_elf_len){ssize_t w=write(fd,g_gghook_agent_elf+off,g_gghook_agent_elf_len-off); if(w<=0){close(fd);unlink(path);return -1;} off+=(size_t)w;}
     if(uid>0)fchown(fd,uid,gid); fchmod(fd,0755);
     if(ctx[0]){ if(fsetxattr(fd,"security.selinux",ctx,strlen(ctx)+1,0)!=0){ /* best effort; helper also tries path */ } }
@@ -2603,6 +2614,13 @@ int main(int argc, char** argv) {
     const char* role = argv[1];
     g_host_uid = atoi(argv[2]);
     const char* selfpath = argv[3];
+    {
+        const char* slash = strrchr(selfpath, '/');
+        if (slash && (size_t)(slash - selfpath) < sizeof(g_helper_dir)) {
+            memcpy(g_helper_dir, selfpath, (size_t)(slash - selfpath));
+            g_helper_dir[slash - selfpath] = 0;
+        }
+    }
     if (strcmp(role, "gg") != 0 && strcmp(role, "rlgg") != 0) role = "app";
     snprintf(g_role, sizeof(g_role), "%s", role);
     if (g_host_uid <= 0) { fprintf(stderr, "bad host_uid=%s\n", argv[2]); return 2; }
