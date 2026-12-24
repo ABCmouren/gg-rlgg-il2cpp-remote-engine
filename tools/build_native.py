@@ -80,6 +80,18 @@ def main():
         run(hcmd)
         helpers[abi] = out
 
+    # Embed the tiny DEX used to expose __ggx_native_rpc inside GG's LuaJ.
+    dex_path = build / "ggx_lua_bridge.dex"
+    if not dex_path.exists():
+        raise SystemExit(f"missing Lua bridge dex (run tools/build_lua_bridge.py first): {dex_path}")
+    dex_bytes = dex_path.read_bytes()
+    dh = build / "ggx_lua_bridge_bin.h"
+    with dh.open("w", newline="\n") as f:
+        f.write("#ifndef GGX_LUA_BRIDGE_BIN_H\n#define GGX_LUA_BRIDGE_BIN_H\n")
+        f.write("static const unsigned char ggx_lua_bridge_dex[] = {" + ",".join(map(str, dex_bytes)) + "};\n")
+        f.write(f"static const unsigned int ggx_lua_bridge_dex_len = {len(dex_bytes)};\n#endif\n")
+    print(f"embedded Lua bridge dex {len(dex_bytes)} bytes")
+
     # Generate embedded helper array exactly as ggx_launch.c expects.
     a = helpers["arm64-v8a"].read_bytes()
     b = helpers["armeabi-v7a"].read_bytes()

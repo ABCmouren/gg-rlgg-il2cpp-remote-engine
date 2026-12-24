@@ -17,6 +17,10 @@
 #include <link.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/time.h>
+#include <stddef.h>
 #include <atomic>
 #include <elf.h>
 #include <string>
@@ -40,6 +44,12 @@ struct HookSlot {
   void *target;
   void *stub;
   std::atomic<unsigned long long> calls;
+  std::atomic<int> drop_on;
+  std::atomic<int> drop_arg;
+  std::atomic<unsigned long long> drop_val;
+  std::atomic<unsigned long long> drop_mask;
+  std::atomic<unsigned long long> drop_ret;
+  std::atomic<unsigned long long> drop_hits;
 };
 
 struct Event {
@@ -59,7 +69,8 @@ static HookSlot g_hooks[MAX_HOOKS];
 static Event g_events[MAX_EVENTS];
 static std::atomic<unsigned long long> g_event_seq{0};
 static std::atomic<unsigned long long> g_hook_calls{0};
-static char g_req[256] = {0}, g_resp[256] = {0};
+static int g_listen_fd = -1;
+static int g_client_fd = -1;
 static std::atomic<bool> g_ready{false};
 static std::atomic<int> g_sh_state{0}; // 0=initializing, 1=armed, 2=failed
 static std::atomic<int> g_sh_errno{-1};
@@ -134,6 +145,18 @@ static void pre_interceptor(shadowhook_cpu_context_t *c, void *data) {
       return (unsigned long long)SHADOWHOOK_CALL_PREV(proxy_##N, a0, a1, a2, a3, a4, a5, a6, a7); \
     unsigned long long ts = mono_ns(); \
     unsigned long long args[8] = {a0, a1, a2, a3, a4, a5, a6, a7}; \
+    if (s->drop_on.load(std::memory_order_acquire)) { \
+      int di = s->drop_arg.load(std::memory_order_relaxed); \
+      if (di >= 0 && di < 8) { \
+        unsigned long long dv = args[di] & s->drop_mask.load(std::memory_order_relaxed); \
+        if (dv == s->drop_val.load(std::memory_order_relaxed)) { \
+          unsigned long long dr = s->drop_ret.load(std::memory_order_relaxed); \
+          s->drop_hits.fetch_add(1, std::memory_order_relaxed); \
+          publish_proxy(s, ts, args, dr); \
+          return dr; \
+        } \
+      } \
+    } \
     unsigned long long ret = (unsigned long long)SHADOWHOOK_CALL_PREV(proxy_##N, a0, a1, a2, a3, a4, a5, a6, a7); \
     publish_proxy(s, ts, args, ret); \
     return ret; \
@@ -154,6 +177,8 @@ static HookSlot *alloc_slot(int proxy) {
     bool expected = false;
     if (g_hooks[i].used.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
       g_hooks[i].calls.store(0, std::memory_order_relaxed);
+      g_hooks[i].drop_on.store(0, std::memory_order_relaxed);
+      g_hooks[i].drop_hits.store(0, std::memory_order_relaxed);
       g_hooks[i].id = (unsigned)i + 1;
       g_hooks[i].kind = proxy ? KIND_PROXY : KIND_INTERCEPT;
       g_hooks[i].target = nullptr;
@@ -167,6 +192,7 @@ static HookSlot *alloc_slot(int proxy) {
 
 static void release_slot(HookSlot *s) {
   if (!s) return;
+  s->drop_on.store(0, std::memory_order_release);
   s->stub = nullptr;
   s->target = nullptr;
   s->label[0] = 0;
@@ -224,16 +250,14 @@ static int install_proxy(void *target, const char *label, int use_sym, const cha
 }
 
 static void write_resp(const char *s) {
-  char tmp[288];
-  snprintf(tmp, sizeof(tmp), "%s.tmp", g_resp);
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-  if (fd < 0) return;
+  if (g_client_fd < 0) return;
   size_t n = strlen(s), o = 0;
-  while (o < n) { ssize_t w = write(fd, s + o, n - o); if (w <= 0) break; o += (size_t)w; }
-  close(fd);
-  chmod(tmp, 0666);
-  rename(tmp, g_resp);
-  chmod(g_resp, 0666);
+  while (o < n) {
+    ssize_t w = send(g_client_fd, s + o, n - o, MSG_NOSIGNAL);
+    if (w <= 0) break;
+    o += (size_t)w;
+  }
+  (void)send(g_client_fd, "\n", 1, MSG_NOSIGNAL);
 }
 
 static const char *lib_from_proc(char *out, size_t cap) {
@@ -358,15 +382,25 @@ static bool i2_ensure() {
   LOGI("il2cpp invoke api ready build=%s images=%zu hot=%s runtime_invoke=%p", g_i2.build_id.c_str(), g_i2.images.size(), g_i2.hot_image.c_str(), g_i2.runtime_invoke);
   return true;
 }
-static void* i2_find_class(const char* name) {
+static void* i2_find_class(const char* fullname) {
   if (!i2_ensure()) return nullptr;
+  char nsbuf[160] = {0};
+  const char* name = fullname ? fullname : "";
+  const char* dot = strrchr(name, '.');
+  if (dot) {
+    size_t nl = (size_t)(dot - name);
+    if (nl >= sizeof(nsbuf)) return nullptr;
+    memcpy(nsbuf, name, nl); nsbuf[nl] = 0;
+    name = dot + 1;
+  }
+  const char* ns = nsbuf;
   i2_refresh_images();
   if (!g_i2.hot_image.empty()) {
     for (void* im : g_i2.images) {
-      const char* nm = g_i2.image_get_name(im); if (nm && g_i2.hot_image == nm) { void* k = g_i2.class_from_name(im, "", name); if (k) return k; }
+      const char* nm = g_i2.image_get_name(im); if (nm && g_i2.hot_image == nm) { void* k = g_i2.class_from_name(im, ns, name); if (k) return k; }
     }
   }
-  for (void* im : g_i2.images) { void* k = g_i2.class_from_name(im, "", name); if (k) return k; }
+  for (void* im : g_i2.images) { void* k = g_i2.class_from_name(im, ns, name); if (k) return k; }
   return nullptr;
 }
 #undef I2BIND
@@ -427,6 +461,34 @@ static void handle_cmd(char *line) {
     else install_proxy((void *)(uintptr_t)addr, b, 0, nullptr, nullptr, resp, RESP_CAP);
   } else if (sscanf(line, "PROXY_SYM %159s %159s %159s", a, b, c) == 3) {
     install_proxy(nullptr, c, 1, a, b, resp, RESP_CAP);
+  } else if (strncmp(line, "PROXY_DROP ", 11) == 0) {
+    unsigned id = 0; char arg[32] = {0}, val[32] = {0}, mask[32] = {0}, ret[32] = {0};
+    int n = sscanf(line, "PROXY_DROP %u %31s %31s %31s %31s", &id, arg, val, mask, ret);
+    if (id < 1 || id > MAX_PROXY_SLOTS) snprintf(resp, RESP_CAP, "ERR proxy-drop-id\n");
+    else {
+      HookSlot *s = &g_hooks[id - 1];
+      if (!s->used.load(std::memory_order_acquire) || s->kind != KIND_PROXY) snprintf(resp, RESP_CAP, "ERR not-proxy\n");
+      else if (n == 2 && !strcmp(arg, "OFF")) {
+        s->drop_on.store(0, std::memory_order_release);
+        snprintf(resp, RESP_CAP, "OK proxy-drop id=%u OFF hits=%llu\n", id, (unsigned long long)s->drop_hits.load());
+      } else if (n >= 3) {
+        int ai = atoi(arg);
+        if (ai < 0 || ai >= 8) snprintf(resp, RESP_CAP, "ERR proxy-drop-arg\n");
+        else {
+          unsigned long long mv = strtoull(val, nullptr, 0);
+          unsigned long long mm = mask[0] ? strtoull(mask, nullptr, 0) : ~0ULL;
+          unsigned long long mr = ret[0] ? strtoull(ret, nullptr, 0) : 0ULL;
+          s->drop_arg.store(ai, std::memory_order_relaxed);
+          s->drop_mask.store(mm, std::memory_order_relaxed);
+          s->drop_val.store(mv, std::memory_order_relaxed);
+          s->drop_ret.store(mr, std::memory_order_relaxed);
+          s->drop_hits.store(0, std::memory_order_relaxed);
+          s->drop_on.store(1, std::memory_order_release);
+          snprintf(resp, RESP_CAP, "OK proxy-drop id=%u arg=%d value=0x%llx mask=0x%llx ret=0x%llx\n",
+                   id, ai, mv, mm, mr);
+        }
+      } else snprintf(resp, RESP_CAP, "ERR proxy-drop-args\n");
+    }
   } else if (sscanf(line, "RESOLVE %159s %159s", a, b) == 2) {
     void *h = shadowhook_dlopen(a);
     void *p = h ? shadowhook_dlsym(h, b) : nullptr;
@@ -566,6 +628,65 @@ static void handle_cmd(char *line) {
         else snprintf(resp, RESP_CAP, "OK invoked obj=%llx target=%llx old=%llx ret=%p\n", (unsigned long long)obj, (unsigned long long)target, (unsigned long long)old, ret);
       }
     }
+  } else if (strncmp(line, "IL2CPP_CALL ", 12) == 0) {
+    /* Generic IL2CPP runtime_invoke helper: no game class/method names are
+     * embedded here. Callers pass class/method/argc and up to two raw argument
+     * blobs in hex. This is used for read-only queries such as collision tests. */
+    char clsname[128] = {0}, mname[128] = {0}, objhex[40] = {0}, h0[129] = {0}, h1[129] = {0};
+    int argc = 0;
+    int nf = sscanf(line, "IL2CPP_CALL %127s %127s %d %39s %128s %128s", clsname, mname, &argc, objhex, h0, h1);
+    if (nf < 5 || argc < 0 || argc > 2 || !i2_ensure()) {
+      snprintf(resp, RESP_CAP, "ERR il2cpp-call parse/init argc=%d nf=%d\n", argc, nf);
+    } else {
+      void* cls = i2_find_class(clsname);
+      const void* method = cls ? g_i2.class_get_method_from_name(cls, mname, argc) : nullptr;
+      if (!cls || !method) {
+        snprintf(resp, RESP_CAP, "ERR il2cpp-call method cls=%p method=%p argc=%d\n", cls, method, argc);
+      } else {
+        unsigned char abuf[2][64];
+        int alen[2] = {0, 0};
+        int bad = 0;
+        const char* hs[2] = {h0, h1};
+        for (int ai = 0; ai < argc; ++ai) {
+          if (!strcmp(hs[ai], "-") || !hs[ai][0]) { bad = 1; break; }
+          size_t hl = strlen(hs[ai]);
+          if ((hl & 1) || hl > sizeof(abuf[ai]) * 2) { bad = 1; break; }
+          alen[ai] = (int)(hl / 2);
+          for (int j = 0; j < alen[ai]; ++j) {
+            char bb[3] = {hs[ai][j * 2], hs[ai][j * 2 + 1], 0};
+            char* ep = nullptr; long v = strtol(bb, &ep, 16);
+            if (!ep || *ep) { bad = 1; break; }
+            abuf[ai][j] = (unsigned char)v;
+          }
+          if (bad) break;
+        }
+        if (bad) snprintf(resp, RESP_CAP, "ERR il2cpp-call arg-hex argc=%d\n", argc);
+        else {
+          uint64_t obj = strtoull(objhex, nullptr, 16);
+          void* params[2] = {nullptr, nullptr};
+          if (argc > 0) params[0] = abuf[0];
+          if (argc > 1) params[1] = abuf[1];
+          void* exc = nullptr;
+          void* ret = g_i2.runtime_invoke(method, (void*)(uintptr_t)obj, argc ? params : nullptr, &exc);
+          char unboxhex[65] = "-";
+          if (ret && g_i2.object_unbox) {
+            void* up = g_i2.object_unbox(ret);
+            if (up) {
+              const unsigned char* ub = (const unsigned char*)up;
+              for (int j = 0; j < 8; ++j) snprintf(unboxhex + j * 2, 3, "%02x", ub[j]);
+            }
+          }
+          snprintf(resp, RESP_CAP, "OK il2cpp-call ret=%p exc=%p unbox=%s\n", ret, exc, unboxhex);
+        }
+      }
+    }
+  } else if (sscanf(line, "IL2CPP_METHOD %159s %159s %d", a, b, &uid) == 3) {
+    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api\n");
+    else {
+      void* cls = i2_find_class(a);
+      const void* method = cls ? g_i2.class_get_method_from_name(cls, b, (int)uid) : nullptr;
+      snprintf(resp, RESP_CAP, "OK il2cpp-method cls=%p method=%p argc=%d\n", cls, method, (int)uid);
+    }
   } else {
     snprintf(resp, RESP_CAP, "ERR cmd\n");
   }
@@ -573,17 +694,35 @@ static void handle_cmd(char *line) {
 }
 
 static void *server(void *) {
-  LOGI("generic mailbox loop req=%s", g_req);
+  LOGI("generic mailbox listening on abstract socket @gghook_%d", getpid());
   for (;;) {
-    usleep(1500);
-    int fd = open(g_req, O_RDONLY);
-    if (fd < 0) continue;
-    char line[8192] = {0};
-    ssize_t n = read(fd, line, sizeof(line) - 1);
-    close(fd);
-    if (n <= 0) { unlink(g_req); continue; }
-    unlink(g_req);
-    handle_cmd(line);
+    int c = accept4(g_listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (c < 0) { if (errno == EINTR) continue; usleep(1000); continue; }
+    struct ucred cred;
+    socklen_t clen = sizeof(cred);
+    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || cred.uid != 0) {
+      close(c);
+      continue;
+    }
+    g_client_fd = c;
+    struct timeval tv = { .tv_sec = 12, .tv_usec = 0 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    for (;;) {
+      char line[8192];
+      int used = 0;
+      while (used < (int)sizeof(line) - 1) {
+        char ch;
+        ssize_t n = recv(c, &ch, 1, 0);
+        if (n <= 0) break;
+        if (ch == '\n') break;
+        if (ch != '\r') line[used++] = ch;
+      }
+      line[used] = 0;
+      if (used <= 0) break;
+      handle_cmd(line);
+    }
+    g_client_fd = -1;
+    close(c);
   }
   return nullptr;
 }
@@ -601,15 +740,20 @@ static void* shadowhook_worker(void*) {
   return nullptr;
 }
 __attribute__((constructor)) static void init() {
-  char pkg[128]; lib_from_proc(pkg, sizeof(pkg));
-  char dir[256]; snprintf(dir, sizeof(dir), "/data/user/0/%s/cache", pkg);
-  snprintf(g_req, sizeof(g_req), "%s/.gghook_req", dir);
-  snprintf(g_resp, sizeof(g_resp), "%s/.gghook_resp", dir);
-  int fd = open(g_req, O_WRONLY | O_CREAT, 0666); if (fd >= 0) close(fd);
-  fd = open(g_resp, O_WRONLY | O_CREAT, 0666); if (fd >= 0) close(fd);
-  chmod(g_req, 0666); chmod(g_resp, 0666);
+  struct sockaddr_un su;
+  memset(&su, 0, sizeof(su));
+  su.sun_family = AF_UNIX;
+  int nl = snprintf(su.sun_path + 1, sizeof(su.sun_path) - 1, "gghook_%d", getpid());
+  socklen_t slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)nl);
+  g_listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (g_listen_fd >= 0 && bind(g_listen_fd, (struct sockaddr*)&su, slen) == 0 && listen(g_listen_fd, 16) == 0) {
+    /* bound: no filesystem path and no package-name dependency */
+  } else if (g_listen_fd >= 0) {
+    close(g_listen_fd);
+    g_listen_fd = -1;
+  }
   pthread_t th;
-  if (pthread_create(&th, nullptr, server, nullptr) == 0) pthread_detach(th);
+  if (g_listen_fd >= 0 && pthread_create(&th, nullptr, server, nullptr) == 0) pthread_detach(th);
   pthread_t ih;
   if (pthread_create(&ih, nullptr, shadowhook_worker, nullptr) == 0) pthread_detach(ih);
   else { g_sh_errno.store(SHADOWHOOK_ERRNO_INIT_TASK, std::memory_order_release); g_sh_state.store(2, std::memory_order_release); }

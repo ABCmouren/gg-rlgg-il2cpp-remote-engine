@@ -43,7 +43,7 @@ local function skipped(name, why)
   say("[SKIP] " .. tostring(name) .. " | " .. tostring(why or ""))
 end
 
--- 1. 识别宿主（GG / RLGG / 改名包）与宿主私有邮箱
+-- 1. 识别宿主（GG / RLGG / 改名包）；邮箱是抽象 Unix socket，经 JNI 直调
 local IS_RLGG = (type(getrlyunyz) == "function")
 local function read_self_pkg()
   local ok, p = pcall(function()
@@ -61,41 +61,37 @@ local SELF_PKG = ""
 if G and G.PACKAGE ~= nil then SELF_PKG = tostring(G.PACKAGE) end
 if SELF_PKG == "" then SELF_PKG = read_self_pkg() end
 if SELF_PKG == "" then SELF_PKG = IS_RLGG and "com.eec6e1e69aeee6f6" or "com.tprmc.l" end
-local SUFFIX = ""
-if SELF_PKG == "com.eec6e1e69aeee6f6" then SUFFIX = "_rlgg"
-elseif SELF_PKG == "com.tprmc.l" then SUFFIX = "_gg" end
-local CACHE_DIR = "/data/user/0/" .. SELF_PKG .. "/cache"
-local REQ  = CACHE_DIR .. "/.ggx_req" .. SUFFIX
-local RESP = CACHE_DIR .. "/.ggx_resp" .. SUFFIX
+local RL_APP = nil
+if rawget(_G, "luajava") ~= nil then
+  local names = {}
+  if SELF_PKG ~= "" then names[#names + 1] = SELF_PKG .. ".Application" end
+  names[#names + 1] = "com.eec6e1e69aeee6f6.Application"
+  for _, cn in ipairs(names) do
+    local ok, c = pcall(function() return luajava.bindClass(cn) end)
+    if ok and c then RL_APP = c; break end
+  end
+end
+local HOST_RPC = rawget(_G, "__ggx_native_rpc")
 
 local function msleep(ms)
   if G and type(G.sleep) == "function" then pcall(G.sleep, ms); return end
   pcall(os.execute, string.format("sleep %.3f", ms / 1000))
 end
 
--- 通过宿主 helper 邮箱发一条命令；resp 可能被 helper 用 | 压平多行。
+-- 通过宿主 libggx.so JNI 直调 helper；无文件轮询。
 local function rpc(cmd, timeout_ms)
-  pcall(os.remove, RESP)
-  local f, e = io.open(REQ, "w")
-  if not f then return "ERR:open-req " .. tostring(e) end
-  local ok = pcall(function() f:write(cmd, "\n") end)
-  f:close()
-  if not ok then return "ERR:write-req" end
-  local limit = timeout_ms or 15000
-  local waited, tries = 0, 0
-  while waited < limit do
-    tries = tries + 1
-    local step
-    if tries <= 3 then step = 2 elseif tries <= 8 then step = 6 elseif tries <= 60 then step = 20 else step = 50 end
-    msleep(step); waited = waited + step
-    local r = io.open(RESP, "r")
-    if r then
-      local s = r:read("*a"); r:close()
-      if s and #s > 0 then return (s:gsub("[\r\n]+$", "")) end
-    end
+  local ok, res
+  if RL_APP then
+    ok, res = pcall(function() return RL_APP:nativeAgentCommand(0, "HELPER " .. cmd) end)
+  elseif type(HOST_RPC) == "function" then
+    ok, res = pcall(HOST_RPC, cmd)
+  else
+    return "ERR:no-native-bridge (GG framework must expose __ggx_native_rpc via Application.nativeModule)"
   end
-  pcall(os.remove, REQ)
-  return "ERR:timeout"
+  if not ok then return "ERR:jni " .. tostring(res) end
+  res = tostring(res or "")
+  if res == "" then return "ERR:jni-empty" end
+  return (res:gsub("[\r\n]+$", ""))
 end
 
 local function hook_ping(timeout_ms) return rpc("HOOK_PING " .. TARGET, timeout_ms or 20000) end

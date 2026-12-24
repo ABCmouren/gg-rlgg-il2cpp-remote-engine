@@ -1,5 +1,7 @@
 # GGHook：GG / RLGG 通用 ARM64 动态 Hook 内核
 
+> **v1.2.4**：邮箱改为抽象 Unix 域套接字：helper @ggx_<host_uid>，agent @gghook_<pid>。无文件邮箱、无 HTTP、无包名依赖；Lua 侧走宿主 libggx.so 的 JNI 原生直调。旧 `.gghook_req/.gghook_resp` 与 `.ggx_req/.ggx_resp` 说明仅作历史记录。
+
 > 函数级使用教程（两层命令、CLI/Lua 示例、返回格式、事件、ABI、卸载与排错）：见 `skills/gg-rlgg-il2cpp-remote-engine/SKILL.md` 第 9 节。
 
 ## v1.2.2 通用 ARM64 修复（MuMu + 原生手机）

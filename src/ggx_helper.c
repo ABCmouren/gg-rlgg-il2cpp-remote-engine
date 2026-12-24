@@ -17,6 +17,9 @@
 #include <ctype.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -30,10 +33,80 @@
 #endif
 
 #define TAG "GGXEngine"
-static char g_req[256] = "/sdcard/.ggx_req";
-static char g_resp[256] = "/sdcard/.ggx_resp";
 static char g_role[8] = "gg";
-static char g_cache_dir[256] = "/sdcard";
+static int g_host_uid = 0;
+static int g_mailbox_fd = -1;
+#define GGX_SOCK_PREFIX_HELPER "ggx_"
+#define GGX_SOCK_PREFIX_AGENT  "gghook_"
+
+/* Abstract AF_UNIX sockets: no filesystem entry, no cache path, no package name
+ * and no polling.  The root helper binds ggx_<host_uid>; each injected agent
+ * binds gghook_<target_pid>. */
+static int ggx_sock_name(char* path, socklen_t* plen, const char* prefix, int id) {
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    int n = snprintf(su.sun_path + 1, sizeof(su.sun_path) - 1, "%s%d", prefix, id);
+    if (n <= 0 || n >= (int)sizeof(su.sun_path) - 1) return -1;
+    memcpy(path, &su, offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)n);
+    *plen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)n);
+    return 0;
+}
+
+static int ggx_sock_connect(const char* prefix, int id, int timeout_ms) {
+    char sa_buf[sizeof(struct sockaddr_un)];
+    socklen_t slen = 0;
+    if (ggx_sock_name(sa_buf, &slen, prefix, id) != 0) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr*)sa_buf, slen) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+static int ggx_sock_request_id(const char* prefix, int id, const char* cmd, char* out, int outcap, int timeout_ms) {
+    if (outcap <= 0) return -1;
+    out[0] = 0;
+    int fd = ggx_sock_connect(prefix, id, timeout_ms);
+    if (fd < 0) return -1;
+    size_t cl = strlen(cmd);
+    char* msg = (char*)malloc(cl + 2);
+    if (!msg) { close(fd); return -1; }
+    memcpy(msg, cmd, cl); msg[cl] = '\n'; msg[cl + 1] = 0;
+    size_t off = 0, total = cl + 1;
+    while (off < total) {
+        ssize_t w = send(fd, msg + off, total - off, MSG_NOSIGNAL);
+        if (w <= 0) { free(msg); close(fd); return -1; }
+        off += (size_t)w;
+    }
+    free(msg);
+    int used = 0;
+    while (used < outcap - 1) {
+        char c;
+        ssize_t n = recv(fd, &c, 1, 0);
+        if (n <= 0) break;
+        if (c == '\n') break;
+        if (c != '\r') out[used++] = c;
+    }
+    out[used] = 0;
+    close(fd);
+    return used;
+}
+
+static int ggx_sock_listen_id(const char* prefix, int id) {
+    char sa_buf[sizeof(struct sockaddr_un)];
+    socklen_t slen = 0;
+    if (ggx_sock_name(sa_buf, &slen, prefix, id) != 0) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (bind(fd, (struct sockaddr*)sa_buf, slen) != 0) { close(fd); return -1; }
+    if (listen(fd, 32) != 0) { close(fd); return -1; }
+    return fd;
+}
 #define GA_CI_MAX 262144
 #define GA_SEEN_SZ (1u << 20)
 
@@ -1730,50 +1803,42 @@ static int ggx_send_dup_tcp(int pid, int lport, const unsigned char* data, int l
     return 0;
 }
 
-static void ggx_peer_inbox_path(int own, char* out, size_t cap) {
-    const char* dir;
-    if (own) dir = g_cache_dir[0] ? g_cache_dir : "/sdcard";
-    else dir = (strcmp(g_role, "rlgg") == 0) ? "/data/user/0/com.tprmc.l/cache" : "/data/user/0/com.eec6e1e69aeee6f6/cache";
-    snprintf(out, cap, "%s/.ggx_peer_inbox", dir);
+#define GGX_PEER_Q 64
+static char g_peer_q[GGX_PEER_Q][4096];
+static int g_peer_head = 0, g_peer_tail = 0, g_peer_count = 0;
+
+static void ggx_peer_push_local(const char* msg) {
+    if (g_peer_count >= GGX_PEER_Q) { memmove(g_peer_q[g_peer_head], msg, 4096); g_peer_q[g_peer_head][4095] = 0; return; }
+    snprintf(g_peer_q[g_peer_tail], sizeof(g_peer_q[g_peer_tail]), "%s", msg);
+    g_peer_tail = (g_peer_tail + 1) % GGX_PEER_Q;
+    g_peer_count++;
 }
 
 static void ggx_peer_send(const char* msg, char* resp, size_t cap) {
     if (!msg || !*msg) { snprintf(resp, cap, "ERR peer-empty\n"); return; }
-    char path[320]; ggx_peer_inbox_path(0, path, sizeof(path));
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) { snprintf(resp, cap, "ERR peer-open errno=%d\n", errno); return; }
-    size_t len = strlen(msg);
-    ssize_t wr = write(fd, msg, len);
-    if (wr == (ssize_t)len) wr = write(fd, "\n", 1);
-    close(fd); chmod(path, 0666);
-    if (wr != 1) { snprintf(resp, cap, "ERR peer-write errno=%d\n", errno); return; }
-    snprintf(resp, cap, "PEERSEND ok bytes=%zu\n", len);
+    FILE* f = fopen("/proc/net/unix", "r");
+    if (!f) { snprintf(resp, cap, "ERR peer-unix errno=%d\n", errno); return; }
+    char line[1024], req[4300], out[256];
+    int delivered = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char* p = strstr(line, "@ggx_");
+        if (!p) continue;
+        int uid = atoi(p + 5);
+        if (uid <= 0 || uid == g_host_uid) continue;
+        snprintf(req, sizeof(req), "__PEER_PUSH %s", msg);
+        if (ggx_sock_request_id(GGX_SOCK_PREFIX_HELPER, uid, req, out, sizeof(out), 2000) > 0) delivered++;
+    }
+    fclose(f);
+    if (delivered == 0) ggx_peer_push_local(msg);
+    snprintf(resp, cap, "PEERSEND ok delivered=%d bytes=%zu\n", delivered, strlen(msg));
 }
 
 static void ggx_peer_pop(char* resp, size_t cap) {
-    char path[320]; ggx_peer_inbox_path(1, path, sizeof(path));
-    int fd = open(path, O_RDWR);
-    if (fd < 0) { snprintf(resp, cap, "PEERPOP none\n"); return; }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); unlink(path); snprintf(resp, cap, "PEERPOP none\n"); return; }
-    size_t sz = (size_t)st.st_size; if (sz > 65535) sz = 65535;
-    char* buf = (char*)malloc(sz + 1);
-    if (!buf) { close(fd); snprintf(resp, cap, "ERR peer-oom\n"); return; }
-    ssize_t rd = pread(fd, buf, sz, 0);
-    if (rd <= 0) { free(buf); close(fd); snprintf(resp, cap, "PEERPOP none\n"); return; }
-    buf[rd] = 0;
-    char* nl = strchr(buf, '\n');
-    size_t msglen = nl ? (size_t)(nl - buf) : (size_t)rd;
-    if (msglen && buf[msglen - 1] == '\r') msglen--;
-    char msg[3600]; size_t cp = msglen > 3500 ? 3500 : msglen; memcpy(msg, buf, cp); msg[cp] = 0;
-    if (nl) {
-        size_t rest = (size_t)rd - (size_t)(nl - buf) - 1;
-        if (rest) { memmove(buf, nl + 1, rest); pwrite(fd, buf, rest, 0); }
-        if (ftruncate(fd, (off_t)rest) != 0) { /* best effort */ }
-    } else {
-        ftruncate(fd, 0); unlink(path);
-    }
-    free(buf); close(fd);
+    if (g_peer_count <= 0) { snprintf(resp, cap, "PEERPOP none\n"); return; }
+    char msg[4096];
+    snprintf(msg, sizeof(msg), "%s", g_peer_q[g_peer_head]);
+    g_peer_head = (g_peer_head + 1) % GGX_PEER_Q;
+    g_peer_count--;
     snprintf(resp, cap, "PEERPOP msg=%s\n", msg);
 }
 
@@ -1970,11 +2035,7 @@ static int hk_write_agent_file(int pid,char* path,size_t pcap){
     return 0;
 }
 static int hk_mail_send(int pid,const char* cmd,char* out,size_t outcap,int timeout_ms){
-    char cache[256]; if(hk_cache_of_pid(pid,cache,sizeof(cache))!=0)return -1;
-    char req[360],resp[360],tmp[380]; snprintf(req,sizeof(req),"%s/.gghook_req",cache); snprintf(resp,sizeof(resp),"%s/.gghook_resp",cache); snprintf(tmp,sizeof(tmp),"%s.tmp",req);
-    unlink(resp); int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC,0666); if(fd<0)return -1;
-    size_t l=strlen(cmd); if(write(fd,cmd,l)!= (ssize_t)l || write(fd,"\n",1)!=1){close(fd);unlink(tmp);return -1;} close(fd); chmod(tmp,0666); if(rename(tmp,req)!=0){unlink(tmp);return -1;}
-    int waited=0,got=0; while(waited<timeout_ms){ usleep(10000); waited+=10; int rf=open(resp,O_RDONLY); if(rf<0)continue; ssize_t n=read(rf,out,outcap-1); close(rf); if(n>0){out[n]=0; got=(int)n; break;} }
+    int got=ggx_sock_request_id(GGX_SOCK_PREFIX_AGENT,pid,cmd,out,(int)outcap,timeout_ms);
     if(got<=0){ if(outcap)out[0]=0; return -2; }
     for(int i=0;i<got;i++){ if(out[i]=='\n'||out[i]=='\r')out[i]='|'; }
     while(got>0&&out[got-1]=='|')out[--got]=0;
@@ -2424,58 +2485,58 @@ static void* mailbox_loop(void* unused) {
     char* resp = (char*)malloc(131072);
     if (!resp) return NULL;
     for (;;) {
-        usleep(2000);
-        FILE* f = fopen(g_req, "r");
-        if (!f) continue;
-        char cmd[8192];
-        memset(cmd, 0, sizeof(cmd));
-        if (!fgets(cmd, sizeof(cmd), f)) { fclose(f); continue; }
-        fclose(f);
-        remove(g_req);
-        size_t l = strlen(cmd);
-        while (l && (cmd[l - 1] == '\n' || cmd[l - 1] == '\r')) cmd[--l] = 0;
-        if (!l) continue;
-        handle_cmd(cmd, resp, 131072);
-        char* nl = strchr(resp, '\n');
-        if (nl) *nl = 0;
-        char tmp[300]; snprintf(tmp, sizeof(tmp), "%s.tmp", g_resp);
-        FILE* w = fopen(tmp, "w");
-        if (w) {
-            fputs(resp, w);
-            fclose(w);
-            rename(tmp, g_resp);
+        struct ucred cred;
+        socklen_t clen = sizeof(cred);
+        int c = accept4(g_mailbox_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (c < 0) { if (errno == EINTR) continue; usleep(1000); continue; }
+        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+            (cred.uid != (uid_t)g_host_uid && cred.uid != 0)) {
+            close(c); continue;
         }
+        struct timeval tv = { .tv_sec = 8, .tv_usec = 0 };
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char cmd[8192];
+        int used = 0;
+        while (used < (int)sizeof(cmd) - 1) {
+            char ch;
+            ssize_t n = recv(c, &ch, 1, 0);
+            if (n <= 0) break;
+            if (ch == '\n') break;
+            if (ch != '\r') cmd[used++] = ch;
+        }
+        cmd[used] = 0;
+        if (used > 0) {
+            if (strncmp(cmd, "__PEER_PUSH ", 12) == 0) {
+                ggx_peer_push_local(cmd + 12);
+                snprintf(resp, 131072, "PEER_ACCEPT\n");
+            } else {
+                handle_cmd(cmd, resp, 131072);
+            }
+            char* nl = strchr(resp, '\n');
+            if (nl) *nl = 0;
+            size_t len = strlen(resp);
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = send(c, resp + off, len - off, MSG_NOSIGNAL);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+            (void)send(c, "\n", 1, MSG_NOSIGNAL);
+        }
+        close(c);
     }
     free(resp);
     return NULL;
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s gg|rlgg [mailbox_dir] [self_path]\n", argv[0]); return 2; }
+    if (argc < 4) { fprintf(stderr, "usage: %s gg|rlgg <host_uid> <self_path>\n", argv[0]); return 2; }
     const char* role = argv[1];
-    const char* maildir = NULL;
-    const char* selfpath = argv[0];
-    if (argc >= 3) {
-        if (argv[2][0] == '/') {
-            maildir = argv[2];
-            if (argc >= 4) selfpath = argv[3];
-        } else {
-            int lv = atoi(argv[2]);
-            if (lv == 1 || lv == 2) g_force_level = lv;
-        }
-    }
+    g_host_uid = atoi(argv[2]);
+    const char* selfpath = argv[3];
     if (strcmp(role, "gg") != 0 && strcmp(role, "rlgg") != 0) role = "app";
     snprintf(g_role, sizeof(g_role), "%s", role);
-    if (maildir && maildir[0]) snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", maildir);
-    else snprintf(g_cache_dir, sizeof(g_cache_dir), "/sdcard");
-    const char* sfx = strcmp(role, "gg") == 0 ? "_gg" : (strcmp(role, "rlgg") == 0 ? "_rlgg" : "");
-    if (maildir && maildir[0]) {
-        snprintf(g_req, sizeof(g_req), "%s/.ggx_req%s", maildir, sfx);
-        snprintf(g_resp, sizeof(g_resp), "%s/.ggx_resp%s", maildir, sfx);
-    } else {
-        snprintf(g_req, sizeof(g_req), "/sdcard/.ggx_req%s", sfx);
-        snprintf(g_resp, sizeof(g_resp), "/sdcard/.ggx_resp%s", sfx);
-    }
+    if (g_host_uid <= 0) { fprintf(stderr, "bad host_uid=%s\n", argv[2]); return 2; }
     pid_t p = fork();
     if (p < 0) return 1;
     if (p > 0) return 0;
@@ -2489,9 +2550,13 @@ int main(int argc, char** argv) {
     int lf = open(selfpath, O_RDONLY);
     if (lf < 0) return 3;
     if (flock(lf, LOCK_EX | LOCK_NB) != 0) return 0;
-    unlink(g_resp);
+    g_mailbox_fd = ggx_sock_listen_id(GGX_SOCK_PREFIX_HELPER, g_host_uid);
+    if (g_mailbox_fd < 0) {
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "abstract mailbox bind failed uid=%d errno=%d", g_host_uid, errno);
+        return 4;
+    }
     ggx_start_sniffer();
-    __android_log_print(ANDROID_LOG_INFO, TAG, "standalone helper started role=%s pid=%d exe=%s req=%s sniffer=%d", role, getpid(), selfpath, g_req, g_sniffer_state);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "standalone helper started role=%s pid=%d exe=%s socket=@ggx_%d sniffer=%d", role, getpid(), selfpath, g_host_uid, g_sniffer_state);
     mailbox_loop(NULL);
     return 0;
 }

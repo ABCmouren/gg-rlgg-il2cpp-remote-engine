@@ -1,17 +1,25 @@
 -- 太空杀：场景服务器换装（纯 GG / RLGG Lua，内置 root helper 发包）
 -- 运行环境：安装同版本的 GG_Bridge_v86_udp.apk 或 RLGG_Bridge_v57_udp.apk。
--- 不依赖 PC、ADB、tcpdump、HTTP 桥或 /data/local/tmp；所有通信都在 GG/RLGG 自己的私有目录。
+-- 不依赖 PC、ADB、tcpdump、文件邮箱或 HTTP；经宿主 libggx.so 的 JNI 直调 helper 抽象 socket。
 -- 原理：helper 用 AF_PACKET 找到游戏下一条场景 UDP 心跳并暂停游戏，通过 pidfd_getfd 复用游戏
 -- 自己的 UDP socket 发送 M3 C44 ReqRoomSetClothes / M3 C24 ReqRoomDress（ShareCloth=1），
 -- 再把服务器广播的 MsgRoomSetClothes / MsgRoomDress 原样解析出来。
 
 local GAME_PACKAGE = "com.je.skgame"
 local IS_RLGG = (type(app) == "table" and type(app.getPID) == "function" and type(app.getPackageInfo) == "function")
-local SUFFIX = IS_RLGG and "_rlgg" or "_gg"
-local CACHE_DIR = IS_RLGG and "/data/user/0/com.eec6e1e69aeee6f6/cache" or "/data/user/0/com.tprmc.l/cache"
-local REQ = CACHE_DIR .. "/.ggx_req" .. SUFFIX
-local RESP = CACHE_DIR .. "/.ggx_resp" .. SUFFIX
 local ROLE = IS_RLGG and "RLGG" or "GG"
+local RL_APP = nil
+if IS_RLGG and rawget(_G, "luajava") ~= nil then
+  local names = {}
+  local okp, pn = pcall(function() return app.getPackageName() end)
+  if okp and type(pn) == "string" and pn ~= "" then names[#names + 1] = pn .. ".Application" end
+  names[#names + 1] = "com.eec6e1e69aeee6f6.Application"
+  for _, cn in ipairs(names) do
+    local ok, c = pcall(function() return luajava.bindClass(cn) end)
+    if ok and c then RL_APP = c; break end
+  end
+end
+local HOST_RPC = rawget(_G, "__ggx_native_rpc")
 
 -- 方便输入：套装 ID -> ClothId 列表（其它套装直接输入 ClothId，逗号分隔）
 local SUIT_ALIAS = {
@@ -24,25 +32,20 @@ local function alert(s) pcall(gg.alert, s, "关闭") end
 local function trim(s) s = tostring(s or ""); return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
 local function rpc(cmd, timeout_ms)
-  os.remove(RESP)
-  local f, e = io.open(REQ, "w")
-  if not f then return nil, "ERR:open-req " .. tostring(e) end
-  local ok = pcall(function() f:write(cmd, "\n") end)
-  f:close()
-  if not ok then return nil, "ERR:write-req" end
-  local waited, step = 0, 5
-  local limit = timeout_ms or 30000
-  while waited < limit do
-    pcall(gg.sleep, step)
-    waited = waited + step
-    local r = io.open(RESP, "r")
-    if r then
-      local s = r:read("*a")
-      r:close()
-      if s and #s > 0 then return (s:gsub("[\r\n]+$", "")) end
-    end
+  local ok, res
+  if RL_APP then
+    ok, res = pcall(function() return RL_APP:nativeAgentCommand(0, "HELPER " .. cmd) end)
+  elseif type(HOST_RPC) == "function" then
+    ok, res = pcall(HOST_RPC, cmd)
+  else
+    return nil, "ERR:no-native-bridge (GG framework must expose __ggx_native_rpc via Application.nativeModule)"
   end
-  return nil, "ERR:timeout"
+  if not ok then return nil, "ERR:jni " .. tostring(res) end
+  res = tostring(res or "")
+  if res == "" then return nil, "ERR:jni-empty" end
+  res = res:gsub("[\r\n]+$", "")
+  if res:match("^ERR:helper%-socket") then return nil, res end
+  return res
 end
 
 local function read_varint(b, i)

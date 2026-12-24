@@ -1,5 +1,7 @@
 # GG / RLGG IL2CPP Remote Engine
 
+> **v1.2.4 mailbox transport update（socket + direct JNI）**：文件邮箱已整体移除。helper 控制面为抽象 Unix 域套接字 @ggx_<宿主UID>；目标进程 agent 为 @gghook_<目标PID>；GG↔RLGG peer inbox 改为 helper 间内存队列广播。不再写 .ggx_req/.ggx_resp/.gghook_req/.gghook_resp/.ggx_peer_inbox，不依赖包名，不轮询缓存目录，不使用 HTTP。RLGG Lua 通过既有的 Application.nativeAgentCommand(0, "HELPER <cmd>") 直调 helper、通过 (pid, "<cmd>") 直通 agent；GG 侧复用已有 Application.nativeModule(int, String) native 槽提供同一 RPC。改动只在 ARM .so，GG 与 RLGG 同一份源码同步构建。下方旧文件邮箱描述以本段为准。
+
 > **当前发布 v1.2.2+**：release 附件 RLGG v66 / GG v95 内嵌纯 ARM64 通用动态 Hook 内核（ShadowHook v2.0.1），在 MuMu Houdini 与原生 ARM64 手机均通过真机自测。本版修复原生 Android 上的映射截断/删除路径兼容、APK 覆盖安装后旧 helper 不替换、以及 `dlopen` 构造阶段初始化 ShadowHook 的自锁问题；同时修复 v1.2.0 的 `INTERCEPT_SYM` 分发 Bug。手机自测脚本：`lua/GG_Hook_SelfTest.lua`；函数级教程见 [`skills/gg-rlgg-il2cpp-remote-engine/SKILL.md` 第 9 节](skills/gg-rlgg-il2cpp-remote-engine/SKILL.md)。下方 README 保留的是不注入的旧版 IL2CPP 内存读取引擎说明；两套 helper 命令仍可共存于同一个 `.ggx_server`。
 > **v1.2.3 native invoke bridge**：ARM64 agent 增加最小 IL2CPP `runtime_invoke` 调用桥，邮箱命令 `IL2CPP_STATUS`、`IL2CPP_TEST <obj>`、`FISH_CALL <obj> <uid_hex> <targetId_offset>`。`FISH_CALL` 在调用前临时写 `targetId`，直接调用 `BaseNewAbility.ReqUseAbility()` 并恢复原值；GG 与 RLGG 的 ARM64 helper 使用同一份更新后的 agent 同步构建。
 

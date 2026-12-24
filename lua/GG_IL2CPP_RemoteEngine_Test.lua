@@ -18,16 +18,21 @@ local CONFIG = {
   MAX_INST    = 24,
   FIND_ALIGNED = 1,    -- 找到 1 个页对齐实例就提前结束 FINDINST；0 = 扫满 MAX_INST
 }
--- GG 与 RLGG 各用自己的邮箱文件，两个同时运行也不抢请求。
+-- 邮箱为抽象 Unix socket；Lua 侧走宿主 libggx.so 的 JNI 直调，不再读写文件。
 -- RLGG 也提供 gg.getTargetInfo()，不能靠它区分；RLGG 专有全局 app.getPID()。
 local IS_RLGG = (type(app) == "table" and type(app.getPID) == "function" and type(app.getPackageInfo) == "function")
-local SUFFIX = IS_RLGG and "_rlgg" or "_gg"
--- 邮箱放在 GG/RLGG 自己的私有 cache，不再向 /sdcard 或 /data/local/tmp 写任何引擎文件
-local CACHE_DIR = IS_RLGG and "/data/user/0/com.eec6e1e69aeee6f6/cache" or "/data/user/0/com.tprmc.l/cache"
-local REQ, RESP = CACHE_DIR .. "/.ggx_req" .. SUFFIX, CACHE_DIR .. "/.ggx_resp" .. SUFFIX
--- 不写任何日志文件；只清理旧版脚本留下的日志
-pcall(os.remove, CACHE_DIR .. "/il2cpp_engine_remote_result.txt")
-pcall(os.remove, "/sdcard/il2cpp_engine_remote_result.txt")
+local RL_APP = nil
+if IS_RLGG and rawget(_G, "luajava") ~= nil then
+  local names = {}
+  local okp, pn = pcall(function() return app.getPackageName() end)
+  if okp and type(pn) == "string" and pn ~= "" then names[#names + 1] = pn .. ".Application" end
+  names[#names + 1] = "com.eec6e1e69aeee6f6.Application"
+  for _, cn in ipairs(names) do
+    local ok, c = pcall(function() return luajava.bindClass(cn) end)
+    if ok and c then RL_APP = c; break end
+  end
+end
+local HOST_RPC = rawget(_G, "__ggx_native_rpc")
 local DEF_PKG, DEF_CLS, DEF_FLD, DEF_WRITE = "com.je.skgame", "SceneSystem", "lastPing", "424242"
 local G = gg
 local out, pass, fail, skip = {}, 0, 0, 0
@@ -74,28 +79,18 @@ local function rpc(cmd, timeout_ms)
     timings[#timings + 1] = string.format("%s=%.0f", name, (uptime_sec() - t0) * 1000)
     return res
   end
-  os.remove(RESP)
-  local f, e = io.open(REQ, "w")
-  if not f then return done("ERR:open-req " .. tostring(e)) end
-  local ok = pcall(function() f:write(cmd, "\n") end)
-  f:close()
-  if not ok then return done("ERR:write-req") end
-  local limit = timeout_ms or 15000
-  local waited, tries = 0, 0
-  while waited < limit do
-    tries = tries + 1
-    -- 短命令 2ms 起轮询保证低延迟；PING/FINDINST 等长命令逐步退避到 20ms，
-    -- 避免脚本线程高频打开文件与 helper 抢 CPU（RLGG 下差异尤其明显）。
-    local step = (tries <= 3) and 2 or ((tries <= 8) and 6 or 20)
-    msleep(step)
-    waited = waited + step
-    local r = io.open(RESP, "r")
-    if r then
-      local s = r:read("*a"); r:close()
-      if s and #s > 0 then return done((s:gsub("[\r\n]+$", ""))) end
-    end
+  local ok, res
+  if RL_APP then
+    ok, res = pcall(function() return RL_APP:nativeAgentCommand(0, "HELPER " .. cmd) end)
+  elseif type(HOST_RPC) == "function" then
+    ok, res = pcall(HOST_RPC, cmd)
+  else
+    return done("ERR:no-native-bridge (GG framework must expose __ggx_native_rpc via Application.nativeModule)")
   end
-  return done("ERR:timeout")
+  if not ok then return done("ERR:jni " .. tostring(res)) end
+  res = tostring(res or "")
+  if res == "" then return done("ERR:jni-empty") end
+  return done((res:gsub("[\r\n]+$", "")))
 end
 
 -- 1) 目标包名
@@ -105,7 +100,7 @@ if (pkg == nil or pkg == "") and G and G.getTargetInfo then
   if ok and type(ti) == "table" and ti.packageName and tostring(ti.packageName) ~= "" then pkg = tostring(ti.packageName) end
 end
 if pkg == nil or pkg == "" then pkg = DEF_PKG end
-say("[INFO] package=" .. pkg .. " role=" .. (IS_RLGG and "RLGG" or "GG") .. " mailbox=" .. RESP)
+say("[INFO] package=" .. pkg .. " role=" .. (IS_RLGG and "RLGG" or "GG") .. " mailbox=abstract-unix+jni")
 
 -- 2) PING + 建类索引（引擎自动解析 pid）
 local pong = rpc("PING " .. pkg, 120000)
