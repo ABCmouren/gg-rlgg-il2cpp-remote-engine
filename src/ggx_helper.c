@@ -26,6 +26,7 @@
 #include <linux/if_ether.h>
 #include <net/if.h>
 #include <sys/time.h>
+#include <dlfcn.h>
 #if defined(GGX_HAVE_GGHOOK)
 #include "gghook_agent_bin.h"
 #include <elf.h>
@@ -2212,6 +2213,70 @@ static void hk_hook_req(const char* target,const char* cmd,char* resp,size_t cap
 }
 #endif
 
+/* Generic zstd frame decompression for captured game UDP payloads.
+ * ZSTD_DECOMP <pid> <hex>: finds the target process's loaded libjelib.so,
+ * calls its exported ZSTD_decompress. No game classes/offsets involved. */
+static int ggx_find_mapped_lib(int pid, const char* needle, char* out, size_t cap) {
+    char mp[64]; snprintf(mp, sizeof(mp), "/proc/%d/maps", pid);
+    FILE* f = fopen(mp, "r"); if (!f) return -1;
+    char line[2048];
+    while (fgets(line, sizeof(line), f)) {
+        char* save = NULL; char* tok = strtok_r(line, " \t\r\n", &save);
+        int idx = 0;
+        while (tok) {
+            if (idx == 5) {
+                if (strstr(tok, needle)) { snprintf(out, cap, "%s", tok); fclose(f); return 0; }
+                break;
+            }
+            tok = strtok_r(NULL, " \t\r\n", &save); idx++;
+        }
+    }
+    fclose(f); return -1;
+}
+
+static void ggx_zstd_decomp(const char* args, char* resp, size_t cap) {
+    while (*args == ' ') args++;
+    char* endp = NULL;
+    long pid = strtol(args, &endp, 10);
+    if (!endp || endp == args || pid <= 0) { snprintf(resp, cap, "ERR zstd-args\n"); return; }
+    const char* hx = endp; while (*hx == ' ') hx++;
+    size_t hl = strlen(hx);
+    if ((hl & 1) || hl < 8 || hl > 16000) { snprintf(resp, cap, "ERR zstd-hex\n"); return; }
+    size_t sl = hl / 2;
+    unsigned char* src = (unsigned char*)malloc(sl);
+    if (!src) { snprintf(resp, cap, "ERR zstd-oom\n"); return; }
+    for (size_t i = 0; i < sl; ++i) {
+        char bb[3] = { hx[i*2], hx[i*2+1], 0 };
+        char* ep = NULL; long v = strtol(bb, &ep, 16);
+        if (!ep || *ep) { free(src); snprintf(resp, cap, "ERR zstd-hex\n"); return; }
+        src[i] = (unsigned char)v;
+    }
+    char libpath[768] = {0};
+    if (ggx_find_mapped_lib((int)pid, "libjelib.so", libpath, sizeof(libpath)) != 0) {
+        free(src); snprintf(resp, cap, "ERR zstd-lib-not-mapped pid=%ld\n", pid); return;
+    }
+    void* h = dlopen(libpath, RTLD_NOW | RTLD_GLOBAL);
+    if (!h) { const char* e = dlerror(); snprintf(resp, cap, "ERR zstd-dlopen %s\n", e ? e : "null"); free(src); return; }
+    typedef size_t (*zstd_decompress_fn)(void*, size_t, const void*, size_t);
+    typedef unsigned (*zstd_iserror_fn)(size_t);
+    zstd_decompress_fn zd = (zstd_decompress_fn)dlsym(h, "ZSTD_decompress");
+    zstd_iserror_fn zi = (zstd_iserror_fn)dlsym(h, "ZSTD_isError");
+    if (!zd || !zi) { snprintf(resp, cap, "ERR zstd-symbol\n"); free(src); return; }
+    size_t dcap = 16384;
+    unsigned char* dst = (unsigned char*)malloc(dcap);
+    if (!dst) { snprintf(resp, cap, "ERR zstd-oom\n"); free(src); return; }
+    size_t r = zd(dst, dcap, src, sl);
+    free(src);
+    if (zi(r)) { snprintf(resp, cap, "ERR zstd-decompress %zu\n", r); free(dst); return; }
+    size_t maxbytes = (cap > 128) ? (cap - 128) / 2 : 0;
+    size_t outn = r > maxbytes ? maxbytes : r;
+    int u = snprintf(resp, cap, "OK zstd n=%zu out=%zu hex=", r, outn);
+    static const char hxchg[] = "0123456789abcdef";
+    for (size_t i = 0; i < outn; ++i) { unsigned char c = dst[i]; resp[u++] = hxchg[c >> 4]; resp[u++] = hxchg[c & 15]; }
+    resp[u] = 0;
+    free(dst);
+}
+
 static void handle_cmd(const char* line, char* resp, size_t cap) {
     char a[256] = {0}, b[256] = {0}, s1[256] = {0}, s2[256] = {0};
     int pid = 0, n = 0;
@@ -2475,6 +2540,10 @@ static void handle_cmd(const char* line, char* resp, size_t cap) {
         if (!nid || (ucmd == 24 && nid != 1)) { snprintf(resp, cap, "ERR udp-ids\n"); return; }
         int share = opt[0] ? atoi(opt) : 1;
         ggx_udp_dress(pid, ucmd, ids, nid, share != 0, resp, cap);
+        return;
+    }
+    if (strncmp(line, "ZSTD_DECOMP ", 12) == 0) {
+        ggx_zstd_decomp(line + 12, resp, cap);
         return;
     }
     snprintf(resp, cap, "ERR cmd\n");

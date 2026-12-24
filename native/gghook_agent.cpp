@@ -687,6 +687,70 @@ static void handle_cmd(char *line) {
       const void* method = cls ? g_i2.class_get_method_from_name(cls, b, (int)uid) : nullptr;
       snprintf(resp, RESP_CAP, "OK il2cpp-method cls=%p method=%p argc=%d\n", cls, method, (int)uid);
     }
+  } else if (strncmp(line, "ZSTD_DECOMP ", 12) == 0) {
+    /* Generic zstd frame decompression helper: ZSTD_DECOMP <lib> <hex>.
+     * Uses the target process's own ZSTD_decompress (for example libjelib.so
+     * for compressed game UDP packets). No game-specific logic here. */
+    char lib[96] = {0};
+    const char* p = line + 12; while (*p == ' ') ++p;
+    const char* sp = strchr(p, ' ');
+    const char* hx = nullptr;
+    if (sp) { size_t n = (size_t)(sp - p); if (n >= sizeof(lib)) n = sizeof(lib) - 1; memcpy(lib, p, n); hx = sp + 1; while (*hx == ' ') ++hx; }
+    size_t hl = hx ? strlen(hx) : 0;
+    if (!lib[0] || !hx || !*hx || (hl & 1) || hl > 16000) {
+      snprintf(resp, RESP_CAP, "ERR zstd-args\n");
+    } else {
+      size_t sl = hl / 2;
+      unsigned char* src = (unsigned char*)malloc(sl ? sl : 1);
+      int bad = src ? 0 : 1;
+      if (src) {
+        for (size_t i = 0; i < sl; ++i) {
+          char bb[3] = { hx[i * 2], hx[i * 2 + 1], 0 };
+          char* ep = nullptr; long v = strtol(bb, &ep, 16);
+          if (!ep || *ep) { bad = 1; break; }
+          src[i] = (unsigned char)v;
+        }
+      }
+      if (bad) { free(src); snprintf(resp, RESP_CAP, "ERR zstd-hex\n"); }
+      else {
+        static char cached_lib[96] = {0};
+        static void* cached_h = nullptr;
+        void* h = nullptr;
+        if (cached_h && strcmp(cached_lib, lib) == 0) h = cached_h;
+        else {
+          h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
+          if (!h) h = dlopen("libjelib.so", RTLD_NOW | RTLD_GLOBAL);
+          if (h) { snprintf(cached_lib, sizeof(cached_lib), "%s", lib); cached_h = h; }
+        }
+        if (!h) snprintf(resp, RESP_CAP, "ERR zstd-dlopen %s\n", dlerror() ? dlerror() : "null");
+        else {
+          typedef size_t (*zstd_decompress_fn)(void*, size_t, const void*, size_t);
+          typedef unsigned (*zstd_iserror_fn)(size_t);
+          zstd_decompress_fn zd = (zstd_decompress_fn)dlsym(h, "ZSTD_decompress");
+          zstd_iserror_fn zi = (zstd_iserror_fn)dlsym(h, "ZSTD_isError");
+          if (!zd || !zi) snprintf(resp, RESP_CAP, "ERR zstd-symbol\n");
+          else {
+            size_t cap = 16384;
+            unsigned char* dst = (unsigned char*)malloc(cap);
+            if (!dst) snprintf(resp, RESP_CAP, "ERR zstd-oom\n");
+            else {
+              size_t r = zd(dst, cap, src, sl);
+              if (zi(r)) snprintf(resp, RESP_CAP, "ERR zstd-decompress %zu\n", r);
+              else {
+                size_t maxbytes = (RESP_CAP - 96) / 2;
+                size_t outn = r > maxbytes ? maxbytes : r;
+                int u = snprintf(resp, RESP_CAP, "OK zstd n=%zu out=%zu hex=", r, outn);
+                static const char hxchg[] = "0123456789abcdef";
+                for (size_t i = 0; i < outn; ++i) { unsigned char c = dst[i]; resp[u++] = hxchg[c >> 4]; resp[u++] = hxchg[c & 15]; }
+                resp[u] = 0;
+              }
+              free(dst);
+            }
+          }
+        }
+        free(src);
+      }
+    }
   } else {
     snprintf(resp, RESP_CAP, "ERR cmd\n");
   }

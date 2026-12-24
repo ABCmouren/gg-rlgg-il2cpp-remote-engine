@@ -76,7 +76,7 @@ def main():
         hcmd = [cc, "-O2", "-fPIE", "-pie"]
         if abi == "arm64-v8a":
             hcmd += ["-DGGX_HAVE_GGHOOK=1", "-I", build]
-        hcmd += [helper_src, "-llog", "-o", out]
+        hcmd += [helper_src, "-llog", "-ldl", "-o", out]
         run(hcmd)
         helpers[abi] = out
 
