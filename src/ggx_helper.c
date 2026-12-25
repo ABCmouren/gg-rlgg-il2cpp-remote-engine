@@ -2061,7 +2061,7 @@ static int hk_mail_send(int pid,const char* cmd,char* out,size_t outcap,int time
     return got;
 }
 static int hk_ping_wait(int pid,char* out,size_t cap,int timeout_ms){
-    int waited=0; while(waited<timeout_ms){ int n=hk_mail_send(pid,"PING",out,cap,350); waited+=350; if(n>0&&strstr(out,"PONG"))return 0; usleep(30000); waited+=30; } return -1;
+    uint64_t t0=ggx_mono_ms(); while((int)(ggx_mono_ms()-t0)<timeout_ms){ int n=hk_mail_send(pid,"PING",out,cap,350); if(n>0&&strstr(out,"PONG"))return 0; usleep(20000); } return -1;
 }
 
 static uint64_t hk_find_guard_word(int memfd){
@@ -2075,6 +2075,25 @@ static uint64_t hk_find_guard_word(int memfd){
 static int hk_is_in_libunity(uint64_t a){
     for(int i=0;i<g_hk_nmaps;i++){ hk_map_t* m=&g_hk_maps[i]; if(hk_base_is(m->path,"libunity.so")&&a>=m->start&&a<m->end)return 1; }
     return 0;
+}
+/* Bring the already-top launcher activity through a fresh VIEW intent. Unity
+ * dispatches nativeSetLaunchURL (and often a focus/pause/resume cycle) without
+ * covering the game or visiting the home screen. Works on native ARM and
+ * translated ARM guests because the entry is cold before injection. */
+static void hk_trigger_foreground_reentry(int pid){
+    char pkg[160]={0}; if(hk_pkg_of_pid(pid,pkg,sizeof(pkg))!=0) return;
+    char pc[320]; snprintf(pc,sizeof(pc),"/system/bin/cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER %s",pkg);
+    FILE* pp=popen(pc,"r"); if(!pp) return;
+    char line[512], comp[256]={0};
+    while(fgets(line,sizeof(line),pp)){
+        char* s=line; while(*s==' '||*s=='\t')s++; char* e=s+strlen(s); while(e>s&&(e[-1]=='\n'||e[-1]=='\r'||e[-1]==' '||e[-1]=='\t'))*--e=0;
+        if(strchr(s,'/')) snprintf(comp,sizeof(comp),"%s",s);
+    }
+    pclose(pp);
+    if(!comp[0]) return;
+    for(const char* q=comp;*q;q++) if(!((*q>='a'&&*q<='z')||(*q>='A'&&*q<='Z')||(*q>='0'&&*q<='9')||*q=='.'||*q=='_'||*q=='/'||*q=='$')) return;
+    char cmd[900]; snprintf(cmd,sizeof(cmd),"/system/bin/am start -a android.intent.action.VIEW -d 'ggx://wake' -n '%s' --activity-single-top >/dev/null 2>&1",comp);
+    system(cmd);
 }
 static uint64_t hk_find_jni_fn(int memfd,uint64_t unity_base,const char* name){
     char want[96]; size_t wl=strlen(name)+1; if(wl>sizeof(want))return 0; memcpy(want,name,wl);
@@ -2153,6 +2172,34 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
     uint64_t guard=hk_find_guard_word(memfd);
     unsigned char* img=(unsigned char*)calloc(1,needed+32); if(!img){close(memfd);return -1;}
     char tried[256]={0};
+    /* Unified foreground bootstrap for native ARM and translated ARM guests:
+     * patch Unity's pause JNI entry, then deliver a normal VIEW intent to the
+     * already-top launcher Activity. No HOME key, no task switch, no 5s wait. */
+    if(guard){
+        uint64_t jni_pause=hk_find_jni_fn(memfd,unity_base,"nativePause");
+        struct { uint64_t addr; const char* name; } cold[1]={{jni_pause,"nativePause-jni"}};
+        for(int e=0;e<1;e++){
+            uint64_t F=cold[e].addr; if(!F)continue;
+            int64_t d=(int64_t)(cave-F); if((d&3)||d/4<INT32_C(-33554432)||d/4>INT32_C(33554431))continue;
+            uint32_t insn0=0; if(hk_pread_full(memfd,&insn0,4,F)!=0)continue;
+            uint32_t zero=0; hk_pwrite_full(memfd,&zero,4,guard);
+            memset(img,0,needed+32);
+            uint32_t code2[27]={0xd503245fu,0xd10183ffu,0xa90007e0u,0xa9010fe2u,0xa90217e4u,0xa9031fe6u,0xf90023e8u,0xf90027feu,0x58000289u,0xb940012au,0x350000eau,0x5280002au,0xb900012au,0x580002a0u,0xd2800041u,0x58000230u,0xd63f0200u,0xf94023e8u,0xa9431fe6u,0xa94217e4u,0xa9410fe2u,0xa94007e0u,0xf94027feu,0x910183ffu,insn0,0x580000b0u,0xd61f0200u};
+            memcpy(img,code2,sizeof(code2)); uint64_t f4=F+4,dl_addr=dlopen_addr,path_addr=cave+0x90;
+            memcpy(img+0x70,&guard,8); memcpy(img+0x78,&f4,8); memcpy(img+0x80,&dl_addr,8); memcpy(img+0x88,&path_addr,8); memcpy(img+0x90,agent_path,plen);
+            if(hk_pwrite_full(memfd,img,0x90+plen,cave)!=0)continue;
+            unsigned char tmp[360]={0}; if(hk_pread_full(memfd,tmp,0x90+plen,cave)!=0||memcmp(tmp,img,0x90+plen)!=0)continue;
+            uint32_t branch=0x14000000u|((uint32_t)(d/4)&0x03ffffffu);
+            if(hk_pwrite_full(memfd,&branch,4,F)!=0)continue;
+            uint32_t rb=0; hk_pread_full(memfd,&rb,4,F); if(rb!=branch){hk_pwrite_full(memfd,&insn0,4,F);continue;}
+            hk_trigger_foreground_reentry(pid);
+            char pong[512]={0}; rc=hk_ping_wait(pid,pong,sizeof(pong),3000);
+            uint32_t gseen=0; hk_pread_full(memfd,&gseen,4,guard);
+            hk_pwrite_full(memfd,&insn0,4,F); hk_pwrite_full(memfd,&zero,4,guard); usleep(20000);
+            if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,cold[e].name,sizeof(tried)-strlen(tried)-1); if(gseen)strncat(tried,"*",sizeof(tried)-strlen(tried)-1);
+            if(rc==0){ snprintf(detail,dcap,"%s entry=0x%llx cave=0x%llx guard=0x%llx func=%s tried=%s",pong,(unsigned long long)F,(unsigned long long)cave,(unsigned long long)guard,cold[e].name,tried); free(img); close(memfd); return 0; }
+        }
+    }
     /* Foreground-safe GOT-pointer trampoline: redirect a data GOT slot used by
      * libunity's PLT to our one-shot cave. The PLT instruction itself stays
      * untouched, so this also works when guest code is already translated
@@ -2178,7 +2225,7 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
             hk_pwrite_full(memfd,&zero,4,guard);
             usleep(100000);
             if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,cand[c].name,sizeof(tried)-strlen(tried)-1);
-            if(rc==0){ snprintf(detail,dcap,"%s got=0x%llx plt=0x%llx cave=0x%llx func=%s",pong,(unsigned long long)got_addr,(unsigned long long)stub,(unsigned long long)cave,cand[c].name); free(img); close(memfd); return 0; }
+            if(rc==0){ snprintf(detail,dcap,"%s got=0x%llx plt=0x%llx cave=0x%llx func=%s tried=%s",pong,(unsigned long long)got_addr,(unsigned long long)stub,(unsigned long long)cave,cand[c].name,tried); free(img); close(memfd); return 0; }
         }
     }
     {
@@ -2235,11 +2282,13 @@ static void hk_bg_store_result(int state, int pid, const char* msg) {
 static void* hk_inject_worker(void* arg) {
     struct HkInjectJob* job = (struct HkInjectJob*)arg;
     char detail[768] = {0};
+    uint64_t t_start = ggx_mono_ms();
     int rc = hk_inject_got(job->pid, job->agent, detail, sizeof(detail));
+    uint64_t elapsed = ggx_mono_ms() - t_start;
     unlink(job->agent);
     char msg[1024] = {0};
-    if (rc == 0) snprintf(msg, sizeof(msg), "OK injected pid=%d agent=arm64 %s", job->pid, detail);
-    else snprintf(msg, sizeof(msg), "ERR hook-inject pid=%d %s", job->pid, detail);
+    if (rc == 0) snprintf(msg, sizeof(msg), "OK injected pid=%d agent=arm64 ms=%llu %s", job->pid, (unsigned long long)elapsed, detail);
+    else snprintf(msg, sizeof(msg), "ERR hook-inject pid=%d ms=%llu %s", job->pid, (unsigned long long)elapsed, detail);
     __android_log_print(rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, TAG, "async-inject %s", msg);
     hk_bg_store_result(rc == 0 ? 2 : 3, job->pid, msg);
     free(job);

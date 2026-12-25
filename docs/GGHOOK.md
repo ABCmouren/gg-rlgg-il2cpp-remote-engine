@@ -78,7 +78,7 @@ helper 侧的通用转发：
 - `HOOK_REQ <target> <agent命令>`：转发到 agent 并返回文本响应；
 - `HOOK_POLL <target> <since> [max]`：取 agent 原始事件，不再做任何业务字段解码。
 
-注入器优先改写 libunity 的数据 GOT 槽指向一次性代码洞，由下一次正常 PLT 调用触发 `dlopen`；PLT 指令本身保持不动。代码洞、libc 入口和被动 `nativePause` 仅作为后备候选，全程不发送 HOME 键、不启动 launcher，也不重启游戏。
+注入器在原生 ARM64 与翻译 ARM 环境使用同一条路径：先给 Unity `nativePause` JNI 入口装一次性代码洞，再用标准 VIEW intent 让已在前台的启动 Activity 走一次单顶重入；该回调随触发执行代码洞并 `dlopen` agent，结束后原指令照常执行。全程不发送 HOME 键、不启动 launcher、不切换任务。若目标不是 Unity 或该入口不可用，再尝试数据 GOT 槽和冷入口候选。
 
 ## 通用 Hook ABI
 
