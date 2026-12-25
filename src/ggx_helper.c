@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -36,6 +37,8 @@
 #define TAG "GGXEngine"
 static char g_role[8] = "gg";
 static int g_host_uid = 0;
+static char g_mailbox_dir[256] = {0};
+static char g_launch_status_path[300] = {0};
 static int g_mailbox_fd = -1;
 static char g_helper_dir[256] = "";
 #define GGX_SOCK_PREFIX_HELPER "ggx_"
@@ -163,6 +166,43 @@ static int proc_cmdline_has_token(pid_t pid, const char* want) {
     return 0;
 }
 
+/* Recognize helpers launched from either the current /data/local/tmp stage or
+ * the legacy app-private cache path.  A staged root helper must evict a stale
+ * helper of the same host UID even though their argv paths differ; otherwise
+ * the old inode keeps the abstract socket or the flock and the new launcher
+ * appears dead.  argv layout after exec is: helper_path role host_uid helper_path. */
+static int proc_is_older_helper_of_uid(int pid, const char* role, int host_uid) {
+    char p[64], buf[1024];
+    snprintf(p, sizeof(p), "/proc/%d/cmdline", pid);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    /* Native argv: helper_path role uid helper_path.
+     * Houdini-translated argv on MuMu: /system/bin/houdini64 helper_path
+     * helper_path role uid helper_path.  Locate the role/uid pair anywhere and
+     * require a helper-path token before it, rather than assuming fixed indices. */
+    const char* toks[16];
+    int nt = 0;
+    size_t off = 0;
+    while (off < (size_t)n && nt < 16) {
+        const char* t = buf + off;
+        size_t l = strnlen(t, (size_t)n - off);
+        if (l == 0) break;
+        toks[nt++] = t;
+        off += l + 1;
+    }
+    for (int i = 0; i + 1 < nt; ++i) {
+        if (strcmp(toks[i], role) != 0 || atoi(toks[i + 1]) != host_uid) continue;
+        for (int j = 0; j < i; ++j) {
+            if (strstr(toks[j], "/.ggx_srv_") != NULL || strstr(toks[j], "/.ggx_server") != NULL) return 1;
+        }
+    }
+    return 0;
+}
+
 /* The launcher overwrites the executable on disk and starts a fresh helper.
  * A previous helper keeps its old mapping and the flock, so terminate the older
  * same-role process before taking the lock. Match exact argv tokens only: su/sh
@@ -180,7 +220,8 @@ static void kill_older_helpers(const char* role, const char* selfpath) {
                 int pid = atoi(de->d_name);
                 if (pid <= 1 || pid == me || pid == pa) continue;
                 if (proc_cmdline_has_token((pid_t)pid, selfpath) ||
-                    proc_cmdline_has_token((pid_t)pid, legacy)) kill(pid, pass == 0 ? SIGTERM : SIGKILL);
+                    proc_cmdline_has_token((pid_t)pid, legacy) ||
+                    proc_is_older_helper_of_uid(pid, role, g_host_uid)) kill(pid, pass == 0 ? SIGTERM : SIGKILL);
             }
             closedir(d);
         }
@@ -2704,6 +2745,69 @@ static void handle_cmd(const char* line, char* resp, size_t cap) {
  * is pre-injected before the UI asks, so the first FIELD/HOOK request is warm.
  */
 static pthread_mutex_t g_cmd_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---- SELinux-safe file mailbox -------------------------------------------------
+ * On several production phones the rooted helper can bind @ggx_<uid> and write to
+ * the host's app-private cache, but untrusted_app cannot connect() to the socket
+ * created by the su/root domain.  The socket then exists yet every host request
+ * fails with helper-socket.  A one-file request/response mailbox in the host's
+ * own cache directory crosses those two SELinux domains (the status file already
+ * proved root can write there and the app can read it).  Transport is fallback
+ * only and uses unique nonce filenames, so late replies can never leak to a newer
+ * request and socket transport remains the fast path when allowed. */
+static void* ggx_file_mailbox_loop(void* unused) {
+    (void)unused;
+    if (!g_mailbox_dir[0]) return NULL;
+    char* resp = (char*)malloc(131072);
+    if (!resp) return NULL;
+    for (;;) {
+        DIR* d = opendir(g_mailbox_dir);
+        char name[192] = {0};
+        if (d) {
+            struct dirent* de;
+            while ((de = readdir(d)) != NULL) {
+                if (strncmp(de->d_name, ".ggx_freq_", 10) == 0) {
+                    snprintf(name, sizeof(name), "%s", de->d_name);
+                    break;
+                }
+            }
+            closedir(d);
+        }
+        if (!name[0]) { usleep(15000); continue; }
+        char reqpath[520], resppath[520], tmppath[540];
+        snprintf(reqpath, sizeof(reqpath), "%s/%s", g_mailbox_dir, name);
+        int fd = open(reqpath, O_RDONLY);
+        if (fd < 0) { usleep(5000); continue; }
+        char cmd[8192] = {0};
+        ssize_t n = read(fd, cmd, sizeof(cmd) - 1);
+        close(fd);
+        unlink(reqpath); /* request is single-consumer; timeout may already have removed it */
+        if (n <= 0) continue;
+        cmd[n] = 0;
+        cmd[strcspn(cmd, "\r\n")] = 0;
+        if (!cmd[0]) continue;
+        resp[0] = 0;
+        pthread_mutex_lock(&g_cmd_mu);
+        handle_cmd(cmd, resp, 131072);
+        pthread_mutex_unlock(&g_cmd_mu);
+        size_t len = strlen(resp);
+        while (len > 0 && (resp[len - 1] == '\n' || resp[len - 1] == '\r')) resp[--len] = 0;
+        snprintf(resppath, sizeof(resppath), "%s/.ggx_fresp_%s", g_mailbox_dir, name + 10);
+        snprintf(tmppath, sizeof(tmppath), "%s.tmp", resppath);
+        fd = open(tmppath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) {
+            size_t off = 0;
+            while (off < len) { ssize_t w = write(fd, resp + off, len - off); if (w <= 0) break; off += (size_t)w; }
+            close(fd);
+            chmod(tmppath, 0666);
+            rename(tmppath, resppath);
+            chmod(resppath, 0666);
+        }
+    }
+    free(resp);
+    return NULL;
+}
+
 #if defined(GGX_HAVE_GGHOOK)
 static int ggx_pid_is_il2cpp_game(int pid, char* pkg, size_t pkgcap) {
     char path[64]; snprintf(path, sizeof(path), "/proc/%d/maps", pid);
@@ -2843,11 +2947,31 @@ static void* mailbox_loop(void* unused) {
     return NULL;
 }
 
+static void helper_launch_status(const char* path, const char* fmt, ...) {
+    if (!path || !*path) return;
+    char buf[640];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    size_t len = strlen(buf), off = 0;
+    while (off < len) { ssize_t w = write(fd, buf + off, len - off); if (w <= 0) break; off += (size_t)w; }
+    close(fd);
+}
+
 int main(int argc, char** argv) {
-    if (argc < 4) { fprintf(stderr, "usage: %s gg|rlgg <host_uid> <self_path>\n", argv[0]); return 2; }
+    if (argc < 4) { fprintf(stderr, "usage: %s gg|rlgg <host_uid> <self_path> [status_path]\n", argv[0]); return 2; }
     const char* role = argv[1];
     g_host_uid = atoi(argv[2]);
     const char* selfpath = argv[3];
+    const char* status_path = argc >= 5 ? argv[4] : NULL;
+    if (status_path && status_path[0]) {
+        snprintf(g_launch_status_path, sizeof(g_launch_status_path), "%s", status_path);
+        const char* sslash = strrchr(status_path, '/');
+        if (sslash && (size_t)(sslash - status_path) < sizeof(g_mailbox_dir)) {
+            memcpy(g_mailbox_dir, status_path, (size_t)(sslash - status_path));
+            g_mailbox_dir[sslash - status_path] = 0;
+        }
+    }
     {
         const char* slash = strrchr(selfpath, '/');
         if (slash && (size_t)(slash - selfpath) < sizeof(g_helper_dir)) {
@@ -2858,28 +2982,36 @@ int main(int argc, char** argv) {
     if (strcmp(role, "gg") != 0 && strcmp(role, "rlgg") != 0) role = "app";
     snprintf(g_role, sizeof(g_role), "%s", role);
     if (g_host_uid <= 0) { fprintf(stderr, "bad host_uid=%s\n", argv[2]); return 2; }
+    helper_launch_status(status_path, "helper-main pid=%d euid=%d role=%s self=%s", (int)getpid(), (int)geteuid(), role, selfpath);
     pid_t p = fork();
-    if (p < 0) return 1;
+    if (p < 0) { helper_launch_status(status_path, "fork failed errno=%d", errno); return 1; }
     if (p > 0) return 0;
     setsid();
     int dn = open("/dev/null", O_RDWR);
     if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
     umask(0);
+    helper_launch_status(status_path, "helper-child pid=%d euid=%d start cleanup", (int)getpid(), (int)geteuid());
     kill_older_helpers(role, selfpath);
     cleanup_legacy_files(role, selfpath);
     /* The helper ELF itself is the singleton lock; no lock file is created. */
     int lf = open(selfpath, O_RDONLY);
-    if (lf < 0) return 3;
-    if (flock(lf, LOCK_EX | LOCK_NB) != 0) return 0;
+    if (lf < 0) { helper_launch_status(status_path, "open-self failed errno=%d self=%s", errno, selfpath); return 3; }
+    if (flock(lf, LOCK_EX | LOCK_NB) != 0) { helper_launch_status(status_path, "flock-lost errno=%d (another helper already serves)", errno); return 0; }
     g_mailbox_fd = ggx_sock_listen_id(GGX_SOCK_PREFIX_HELPER, g_host_uid);
     if (g_mailbox_fd < 0) {
-        __android_log_print(ANDROID_LOG_ERROR, TAG, "abstract mailbox bind failed uid=%d errno=%d", g_host_uid, errno);
+        int be = errno;
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "abstract mailbox bind failed uid=%d errno=%d", g_host_uid, be);
+        helper_launch_status(status_path, "bind-failed uid=%d errno=%d (%s) euid=%d", g_host_uid, be, strerror(be), (int)geteuid());
         return 4;
     }
     ggx_start_sniffer();
+    { pthread_t ftm; if (pthread_create(&ftm, NULL, ggx_file_mailbox_loop, NULL) == 0) pthread_detach(ftm); }
+    helper_launch_status(status_path, "started pid=%d euid=%d uid=%d role=%s socket=@ggx_%d exe=%s", (int)getpid(), (int)geteuid(), g_host_uid, role, g_host_uid, selfpath);
     __android_log_print(ANDROID_LOG_INFO, TAG, "standalone helper started role=%s pid=%d exe=%s socket=@ggx_%d sniffer=%d", role, getpid(), selfpath, g_host_uid, g_sniffer_state);
 #if defined(GGX_HAVE_GGHOOK)
-    { pthread_t th; if (pthread_create(&th, NULL, ggx_autowarm_worker, NULL) == 0) pthread_detach(th); }
+    /* Auto-attach disabled for stability: never scan/read/inject a game merely
+     * because the host launched.  Field index and injection are opt-in via RPC. */
+    __android_log_print(ANDROID_LOG_INFO, TAG, "auto-injection disabled (stability hotfix)");
 #endif
     mailbox_loop(NULL);
     return 0;

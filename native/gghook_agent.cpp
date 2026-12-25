@@ -366,13 +366,25 @@ static int install_proxy(void *target, const char *label, int use_sym, const cha
 
 static void write_resp(const char *s) {
   if (g_client_fd < 0) return;
-  size_t n = strlen(s), o = 0;
+  /* The helper reads one logical response up to the first newline.  Encode
+   * embedded record separators as '|' so multiline replies such as EVENTS,
+   * MODULES and METHODS arrive intact instead of being cut at the header.
+   * Lua consumers already translate '|' back to '\n'. */
+  static char wire[RESP_CAP + 2];
+  size_t n = 0;
+  for (const char *p = s; p && *p && n < RESP_CAP; ++p) {
+    char c = *p;
+    if (c == '\r' || c == '\n') c = '|';
+    wire[n++] = c;
+  }
+  while (n > 0 && wire[n - 1] == '|') --n;
+  wire[n++] = '\n';
+  size_t o = 0;
   while (o < n) {
-    ssize_t w = send(g_client_fd, s + o, n - o, MSG_NOSIGNAL);
+    ssize_t w = send(g_client_fd, wire + o, n - o, MSG_NOSIGNAL);
     if (w <= 0) break;
     o += (size_t)w;
   }
-  (void)send(g_client_fd, "\n", 1, MSG_NOSIGNAL);
 }
 
 static const char *lib_from_proc(char *out, size_t cap) {

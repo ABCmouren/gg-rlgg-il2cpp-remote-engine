@@ -11,8 +11,11 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <pthread.h>
 #include "ggx_helper_bin.h"
 #include "ggx_lua_bridge_bin.h"
@@ -20,6 +23,27 @@
 
 static JavaVM* g_vm = NULL;
 static int g_host_uid = 0;
+static char g_status_path[300] = {0};
+
+static void launch_status(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    __android_log_print(ANDROID_LOG_INFO, TAG, "status: %s", buf);
+    if (!g_status_path[0]) return;
+    int fd = open(g_status_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    size_t len = strlen(buf), off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(fd);
+}
 
 /* GG's UI process embeds LuaJ (pure-Java Lua) and its DEX has no luajava
  * package and no dynamic loadlib.  libggx therefore injects one tiny
@@ -198,6 +222,67 @@ static int ggx_sock_request_uid(int uid, const char* cmd, char* out, int outcap,
     return used;
 }
 
+/* Root-helper socket and app process may live in different SELinux domains on a
+ * production phone: bind by root succeeds, connect from untrusted_app is denied.
+ * The helper therefore also polls the host's own cache directory for nonce-named
+ * request files and returns nonce-named replies.  No socket permission is involved;
+ * the already-proven launch-status file shows both sides can access this dir. */
+static unsigned long long g_file_rpc_seq = 0;
+
+static int ggx_file_request_uid(int uid, const char* cmd, char* out, int outcap, int timeout_ms) {
+    (void)uid;
+    if (!g_status_path[0] || outcap <= 1) return -1;
+    char dir[280];
+    snprintf(dir, sizeof(dir), "%s", g_status_path);
+    char* slash = strrchr(dir, '/');
+    if (!slash) return -1;
+    *slash = 0;
+    unsigned long long seq = __sync_add_and_fetch(&g_file_rpc_seq, 1);
+    char id[96];
+    snprintf(id, sizeof(id), "%d_%llu", (int)getpid(), seq);
+    char req[420], tmp[440], resp[420];
+    snprintf(req, sizeof(req), "%s/.ggx_freq_%s", dir, id);
+    snprintf(tmp, sizeof(tmp), "%s/.ggx_ftmp_%s", dir, id);
+    snprintf(resp, sizeof(resp), "%s/.ggx_fresp_%s", dir, id);
+    unlink(tmp); unlink(resp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return -1;
+    size_t len = strlen(cmd), off = 0;
+    while (off < len) { ssize_t w = write(fd, cmd + off, len - off); if (w <= 0) break; off += (size_t)w; }
+    close(fd);
+    if (off != len) { unlink(tmp); return -1; }
+    chmod(tmp, 0666);
+    if (rename(tmp, req) != 0) { unlink(tmp); return -1; }
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int got = -1;
+    for (;;) {
+        if (access(resp, F_OK) == 0) {
+            int rf = open(resp, O_RDONLY);
+            if (rf >= 0) {
+                int usedn = 0;
+                while (usedn < outcap - 1) {
+                    ssize_t n = read(rf, out + usedn, (size_t)(outcap - 1 - usedn));
+                    if (n <= 0) break;
+                    usedn += (int)n;
+                }
+                out[usedn] = 0;
+                close(rf);
+                got = usedn;
+            }
+            unlink(resp);
+            break;
+        }
+        struct timespec tn;
+        clock_gettime(CLOCK_MONOTONIC, &tn);
+        long elapsed = (tn.tv_sec - t0.tv_sec) * 1000L + (tn.tv_nsec - t0.tv_nsec) / 1000000L;
+        if (elapsed >= timeout_ms) break;
+        usleep(8000);
+    }
+    if (got < 0) unlink(req);
+    return got;
+}
+
 /* Direct JNI/Java call surface.  This is the same in-process call path used by
  * the host's official Lua functions (no file mailbox and no HTTP server).
  *   RLGG Application.nativeAgentCommand(pid, cmd)
@@ -230,10 +315,43 @@ static jstring jni_rpc(JNIEnv* env, jint pid, jstring jcmd) {
     }
     char* out = (char*)malloc(131072);
     if (!out) { (*env)->ReleaseStringUTFChars(env, jcmd, s); return NULL; }
-    int n = ggx_sock_request_uid(g_host_uid, req, out, 131072, timeout_ms);
+    int force_file = 0;
+    if (g_status_path[0]) {
+        char marker[360];
+        snprintf(marker, sizeof(marker), "%s", g_status_path);
+        char* mslash = strrchr(marker, '/');
+        if (mslash) {
+            strcpy(mslash + 1, ".ggx_force_file_rpc");
+            if (access(marker, F_OK) == 0) force_file = 1;
+        }
+    }
+    int n = force_file ? -1 : ggx_sock_request_uid(g_host_uid, req, out, 131072, timeout_ms);
     (*env)->ReleaseStringUTFChars(env, jcmd, raw);
+    if ((force_file || n == -1) && g_status_path[0]) {
+        /* Connect itself was denied/refused.  Root helper has bound the socket
+         * successfully (status says started), so use the cross-domain file
+         * mailbox in the host's own cache.  Do not fall back on an actual RPC
+         * timeout (-2): the helper may still execute that request and a replay
+         * over a second transport could duplicate it. */
+        int fn = ggx_file_request_uid(g_host_uid, req, out, 131072, timeout_ms);
+        if (fn >= 0) n = fn;
+    }
     if (n == -2) snprintf(out, 131072, "ERR:rpc-timeout ms=%d", timeout_ms);
-    else if (n < 0) snprintf(out, 131072, "ERR:helper-socket uid=%d", g_host_uid);
+    else if (n < 0) {
+        char st[420] = {0};
+        if (g_status_path[0]) {
+            int sf = open(g_status_path, O_RDONLY);
+            if (sf >= 0) {
+                ssize_t sn = read(sf, st, sizeof(st) - 1); close(sf);
+                if (sn > 0) {
+                    st[sn] = 0;
+                    for (ssize_t i = 0; i < sn; ++i) if (st[i] == '\n' || st[i] == '\r') st[i] = ' ';
+                }
+            }
+        }
+        if (st[0]) snprintf(out, 131072, "ERR:helper-socket uid=%d state=[%s] file-fallback=failed", g_host_uid, st);
+        else snprintf(out, 131072, "ERR:helper-socket uid=%d state=[no-launch-status] file-fallback=failed", g_host_uid);
+    }
     jstring ret = (*env)->NewStringUTF(env, out);
     free(out);
     return ret;
@@ -331,8 +449,28 @@ static void register_host_natives(JNIEnv* env, const char* pkg) {
 }
 
 static const char* find_su(void) {
-    static const char* sus[] = {"/system/bin/su", "/system/xbin/su", "/sbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su", NULL};
+    static const char* sus[] = {
+        "/system/bin/su", "/system/xbin/su", "/sbin/su",
+        "/data/adb/ksu/bin/su", "/data/adb/magisk/su",
+        "/data/adb/apd/bin/su", "/debug_ramdisk/su", NULL
+    };
     for (int i = 0; sus[i]; i++) if (access(sus[i], X_OK) == 0) return sus[i];
+    /* Some root managers expose su only through a directory already on PATH. */
+    static char found[256];
+    const char* path = getenv("PATH");
+    if (!path || !*path) return NULL;
+    const char* p = path;
+    while (*p) {
+        const char* e = strchr(p, ':');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n > 0 && n + 4 < sizeof(found)) {
+            memcpy(found, p, n);
+            memcpy(found + n, "/su", 4);
+            if (access(found, X_OK) == 0) return found;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
     return NULL;
 }
 
@@ -375,25 +513,64 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     if (off != ggx_helper_elf_len) { __android_log_print(ANDROID_LOG_ERROR, TAG, "write helper short %zu/%u", off, ggx_helper_elf_len); unlink(tmphelper); return JNI_VERSION_1_6; }
     if (rename(tmphelper, helper) != 0) { __android_log_print(ANDROID_LOG_ERROR, TAG, "replace helper failed errno=%d", errno); unlink(tmphelper); return JNI_VERSION_1_6; }
 
-    /* Run the helper directly from our private cache.  Its control mailbox is the
-     * abstract AF_UNIX socket @ggx_<uid>; no cache-path mailbox and no package-name
-     * suffix are involved. */
-    snprintf(cmd, sizeof(cmd), "exec '%s' %s %d '%s'", helper, role, g_host_uid, helper);
+    /* Android 10+ commonly refuses to execute an app_data_file inode even for
+     * root (neverexec / SELinux).  MuMu allowed the old private-cache exec, but
+     * real phones returned ERR:helper-socket.  Stage the same embedded ELF to
+     * /data/local/tmp as root via an atomic rename (ETXTBSY-safe), then exec it.
+     * Every stage writes .ggx_launch_status in the app cache; on failure jni_rpc
+     * embeds that status in ERR:helper-socket so the Lua log is actionable. */
+    snprintf(g_status_path, sizeof(g_status_path), "%s/.ggx_launch_status", dir);
+    char stage[260], tmpstage[320], rootcmd[1900];
+    snprintf(stage, sizeof(stage), "/data/local/tmp/.ggx_srv_%s_%d", role, g_host_uid);
+    snprintf(tmpstage, sizeof(tmpstage), "%s.tmp.%d", stage, (int)getpid());
+    snprintf(rootcmd, sizeof(rootcmd),
+        "/system/bin/cp '%s' '%s' && /system/bin/chmod 0700 '%s' && /system/bin/mv -f '%s' '%s' && exec '%s' '%s' '%d' '%s' '%s'",
+        helper, tmpstage, tmpstage, tmpstage, stage, stage, role, g_host_uid, stage, g_status_path);
+    snprintf(cmd, sizeof(cmd), "exec '%s' %s %d '%s' '%s'", helper, role, g_host_uid, helper, g_status_path);
     const char* su = find_su();
     char uidstr[24]; snprintf(uidstr, sizeof(uidstr), "%d", g_host_uid);
+    launch_status("init pid=%d uid=%d su=%s stage=%s", (int)getpid(), g_host_uid, su ? su : "none", stage);
     pid_t ch = fork();
     if (ch == 0) {
+        setsid();
         if (su) {
-            execl(su, "su", "-c", cmd, (char*)0);
-            /* su exists but cannot be executed: fall through to same-UID launch. */
+            launch_status("trying root pid=%d su=%s", (int)getpid(), su);
+            pid_t root_try = fork();
+            if (root_try == 0) {
+                execl(su, "su", "-c", rootcmd, (char*)0);
+                _exit(127);
+            }
+            if (root_try > 0) {
+                int st = 0;
+                while (waitpid(root_try, &st, 0) < 0 && errno == EINTR) {}
+                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) _exit(0);
+                launch_status("root attempt failed su=%s waitstatus=%d (su exec denied, root denied, or staging failed)", su, st);
+            }
+        } else {
+            /* Last attempt to let a shell discover a root-manager-provided su. */
+            pid_t sh_try = fork();
+            if (sh_try == 0) {
+                execl("/system/bin/sh", "sh", "-c", rootcmd, (char*)0);
+                _exit(127);
+            }
+            if (sh_try > 0) {
+                int st = 0;
+                while (waitpid(sh_try, &st, 0) < 0 && errno == EINTR) {}
+                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) _exit(0);
+                launch_status("root attempt via PATH shell failed waitstatus=%d", st);
+            }
         }
-        /* Rootless virtual/container frameworks run host and guest under the same
-         * real UID.  Executing the helper directly still lets it serve the abstract
-         * helper socket and open same-UID targets when SELinux/ptrace permits it. */
-        execl(helper, helper, role, uidstr, helper, (char*)0);
+        /* Rootless/denied-root fallback.  This can serve the helper mailbox and
+         * return a precise operation error; it cannot ptrace/inject another app. */
+        launch_status("falling back to direct private helper uid=%d path=%s", g_host_uid, helper);
+        execl(helper, helper, role, uidstr, helper, g_status_path, (char*)0);
+        int exerr = errno;
+        launch_status("direct private helper exec failed errno=%d (%s)", exerr, strerror(exerr));
         _exit(127);
     }
-    __android_log_print(ANDROID_LOG_INFO, TAG, "launch role=%s pkg=%s uid=%d helper_bytes=%u su=%s mode=%s fork=%d mailbox=@ggx_%d", role, cmdbuf, g_host_uid, ggx_helper_elf_len, su ? su : "none", su ? "su" : "direct-uid", (int)ch, g_host_uid);
+    __android_log_print(ANDROID_LOG_INFO, TAG,
+        "launch role=%s pkg=%s uid=%d helper_bytes=%u su=%s mode=staged-root-fallback-uid stage=%s fork=%d mailbox=@ggx_%d",
+        role, cmdbuf, g_host_uid, ggx_helper_elf_len, su ? su : "none", stage, (int)ch, g_host_uid);
     register_host_natives(env, cmdbuf);
     if (strcmp(role, "gg") == 0) start_lua_bridge(env);
     return JNI_VERSION_1_6;
