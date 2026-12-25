@@ -791,7 +791,10 @@ static void handle_cmd(char *line) {
     } else {
       uint64_t obj = strtoull(objhex, nullptr, 16);
       void* cls = nullptr;
-      cls = i2_find_class(clsname);
+      if (!strcmp(clsname, "@obj")) {
+        /* 通用对象分派：从对象头取实际 Il2CppClass，不写死地址/类名。 */
+        if (obj > 0x10000) memcpy(&cls, (void*)(uintptr_t)obj, 8);
+      } else cls = i2_find_class(clsname);
       const void* method = cls ? g_i2.class_get_method_from_name(cls, mname, argc) : nullptr;
       if (!cls || !method) {
         snprintf(resp, RESP_CAP, "ERR il2cpp-call method cls=%p method=%p argc=%d\n", cls, method, argc);
