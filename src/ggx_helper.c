@@ -2068,7 +2068,13 @@ static uint64_t hk_find_guard_word(int memfd){
     for(int i=0;i<g_hk_nmaps;i++){
         hk_map_t* m=&g_hk_maps[i]; if(!hk_base_is(m->path,"libunity.so")||m->perms[0]!='r'||m->perms[1]!='w')continue;
         uint64_t len=m->end-m->start; if(len<4096||len>4ULL*1024*1024)continue;
-        uint64_t cand=m->end-8; unsigned char z[8]; if(hk_pread_full(memfd,z,8,cand)!=0)continue; int all0=1; for(int k=0;k<8;k++)if(z[k])all0=0; if(all0)return cand;
+        uint64_t span=m->end-m->start; if(span>65536) span=65536;
+        for(uint64_t k=0;k+8<=span;k+=8){
+            uint64_t cand=m->end-8-k; unsigned char z[8];
+            if(hk_pread_full(memfd,z,8,cand)!=0)continue;
+            int all0=1; for(int x=0;x<8;x++)if(z[x])all0=0;
+            if(all0)return cand;
+        }
     }
     return 0;
 }
@@ -2168,7 +2174,10 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
     struct { uint64_t off; uint64_t addr; uint64_t got; const char* name; } cand[8]={{off_malloc,libc_base+off_malloc,0,"malloc"},{off_free,libc_base+off_free,0,"free"},{off_mtx,libc_base+off_mtx,0,"pthread_mutex_lock"},{off_pth,libc_base+off_pth,0,"pthread_getspecific"},{off_clock,libc_base+off_clock,0,"clock_gettime"},{off_gtod,libc_base+off_gtod,0,"gettimeofday"},{off_gettid,libc_base+off_gettid,0,"gettid"},{0,0,0,NULL}};
     int have_any=0; for(int c=0;c<8;c++){ if(!cand[c].off)continue; if(!cand[c].off)continue; uint64_t g=hk_scan_ptr(memfd,pid,cand[c].addr); if(g){cand[c].got=g;have_any=1;} }
     if(!have_any){snprintf(detail,dcap,"libunity-got-not-found");close(memfd);return -1;}
-    size_t plen=strlen(agent_path)+1; size_t needed=0x90+plen+16; uint64_t cave=hk_find_code_cave(memfd,needed); if(!cave){snprintf(detail,dcap,"code-cave-not-found need=%zu",needed);close(memfd);return -1;}
+    size_t plen=strlen(agent_path)+1; size_t needed=0x90+plen+32; uint64_t cave=hk_find_code_cave(memfd,needed); if(!cave){snprintf(detail,dcap,"code-cave-not-found need=%zu",needed);close(memfd);return -1;}
+    /* Completion flag must be in writable memory (the injected ARM code stores 1).
+     * Pick any zero 8-byte slot near the end of libunity's rw mapping; newer runs
+     * set the old fixed end-8 slot to 1 during normal startup. */
     uint64_t guard=hk_find_guard_word(memfd);
     unsigned char* img=(unsigned char*)calloc(1,needed+32); if(!img){close(memfd);return -1;}
     char tried[256]={0};
@@ -2688,6 +2697,101 @@ static void handle_cmd(const char* line, char* resp, size_t cap) {
     snprintf(resp, cap, "ERR cmd\n");
 }
 
+/* ---------------- Native auto-attach / prewarm engine -------------
+ * No game names, no device checks, no script input.  Any app process that
+ * maps both libunity.so and libil2cpp.so is treated as an il2cpp game.
+ * Field/class index is built in the root helper in C and the ARM64 hook agent
+ * is pre-injected before the UI asks, so the first FIELD/HOOK request is warm.
+ */
+static pthread_mutex_t g_cmd_mu = PTHREAD_MUTEX_INITIALIZER;
+#if defined(GGX_HAVE_GGHOOK)
+static int ggx_pid_is_il2cpp_game(int pid, char* pkg, size_t pkgcap) {
+    char path[64]; snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    FILE* f = fopen(path, "r"); if (!f) return 0;
+    int has_unity = 0, has_il2cpp = 0; char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "libunity.so")) has_unity = 1;
+        if (strstr(line, "libil2cpp.so")) has_il2cpp = 1;
+        if (has_unity && has_il2cpp) break;
+    }
+    fclose(f);
+    if (!has_unity || !has_il2cpp) return 0;
+    if (pkg && pkgcap) {
+        pkg[0] = 0; snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+        FILE* c = fopen(path, "rb");
+        if (c) { size_t n = fread(pkg, 1, pkgcap - 1, c); pkg[n] = 0; fclose(c); }
+        char* colon = strchr(pkg, ':'); if (colon) *colon = 0;
+    }
+    return 1;
+}
+static int ggx_scan_games(int* out, int max) {
+    DIR* d = opendir("/proc"); if (!d) return 0;
+    int n = 0; struct dirent* de;
+    while ((de = readdir(d)) != NULL && n < max) {
+        if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+        int pid = atoi(de->d_name); if (pid <= 0 || pid == (int)getpid()) continue;
+        char pkg[160]; if (ggx_pid_is_il2cpp_game(pid, pkg, sizeof(pkg))) out[n++] = pid;
+    }
+    closedir(d);
+    for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) if (out[j] > out[i]) { int t = out[i]; out[i] = out[j]; out[j] = t; }
+    return n;
+}
+static void* ggx_autowarm_worker(void* unused) {
+    (void)unused;
+    int warmed_pid = 0;
+    uint64_t last_inject_try = 0;
+    for (;;) {
+        usleep(250000);
+        int pids[8]; int n = ggx_scan_games(pids, 8);
+        if (n > 0) {
+            int pid = pids[0];
+            if (pid != warmed_pid) {
+                pthread_mutex_lock(&g_cmd_mu);
+                char err[128] = {0}; uint64_t t0 = ggx_mono_ms();
+                int rc = ensure_target(pid, err, sizeof(err));
+                uint64_t ms = ggx_mono_ms() - t0;
+                pthread_mutex_unlock(&g_cmd_mu);
+                if (rc == 0) {
+                    if (g_ci_n >= 256) {
+                        warmed_pid = pid;
+                        __android_log_print(ANDROID_LOG_INFO, TAG, "autowarm field-index pid=%d classes=%d ms=%llu", pid, g_ci_n, (unsigned long long)ms);
+                    } else {
+                        /* Unity/il2cpp metadata may not be mapped yet in the first few
+                         * hundred ms of app startup.  Keep retrying instead of caching 0. */
+                        g_idx_ready = 0;
+                        __android_log_print(ANDROID_LOG_INFO, TAG, "autowarm field-index pid=%d pending classes=%d ms=%llu", pid, g_ci_n, (unsigned long long)ms);
+                    }
+                } else {
+                    __android_log_print(ANDROID_LOG_WARN, TAG, "autowarm field-index pid=%d failed ms=%llu %s", pid, (unsigned long long)ms, err);
+                }
+            }
+            /* Only pre-inject after the process has mapped enough il2cpp metadata
+             * to build the full index.  Hammering a still-booting Unity process
+             * with pause-entry patches is both useless and harmful to Houdini's
+             * translated-code cache. */
+            if (warmed_pid == pid) {
+                for (int i = 0; i < n; ++i) {
+                    int gpid = pids[i]; char pong[192] = {0};
+                    if (hk_mail_send(gpid, "PING", pong, sizeof(pong), 120) > 0 && strstr(pong, "PONG")) continue;
+                    if (__atomic_load_n(&g_inject_busy, __ATOMIC_ACQUIRE)) break;
+                    uint64_t now = ggx_mono_ms();
+                    if (last_inject_try && now - last_inject_try < 3000) break;
+                    last_inject_try = now;
+                    char ts[24], resp[160] = {0}; snprintf(ts, sizeof(ts), "%d", gpid);
+                    int rc = hk_hook_inject_async(ts, resp, sizeof(resp));
+                    __android_log_print(ANDROID_LOG_INFO, TAG, "autowarm inject pid=%d rc=%d ms=%llu %s", gpid, rc, (unsigned long long)(ggx_mono_ms() - now), resp);
+                    break;
+                }
+            }
+        } else if (warmed_pid) {
+            warmed_pid = 0;
+        }
+        usleep(1750000);
+    }
+    return NULL;
+}
+#endif
+
 static void* mailbox_loop(void* unused) {
     (void)unused;
     char* resp = (char*)malloc(131072);
@@ -2718,7 +2822,9 @@ static void* mailbox_loop(void* unused) {
                 ggx_peer_push_local(cmd + 12);
                 snprintf(resp, 131072, "PEER_ACCEPT\n");
             } else {
+                pthread_mutex_lock(&g_cmd_mu);
                 handle_cmd(cmd, resp, 131072);
+                pthread_mutex_unlock(&g_cmd_mu);
             }
             char* nl = strchr(resp, '\n');
             if (nl) *nl = 0;
@@ -2772,6 +2878,9 @@ int main(int argc, char** argv) {
     }
     ggx_start_sniffer();
     __android_log_print(ANDROID_LOG_INFO, TAG, "standalone helper started role=%s pid=%d exe=%s socket=@ggx_%d sniffer=%d", role, getpid(), selfpath, g_host_uid, g_sniffer_state);
+#if defined(GGX_HAVE_GGHOOK)
+    { pthread_t th; if (pthread_create(&th, NULL, ggx_autowarm_worker, NULL) == 0) pthread_detach(th); }
+#endif
     mailbox_loop(NULL);
     return 0;
 }

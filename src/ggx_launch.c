@@ -16,7 +16,6 @@
 #include <pthread.h>
 #include "ggx_helper_bin.h"
 #include "ggx_lua_bridge_bin.h"
-#include "sk_payload_bin.h"
 #define TAG "GGXLaunch"
 
 static JavaVM* g_vm = NULL;
@@ -337,41 +336,6 @@ static const char* find_su(void) {
     return NULL;
 }
 
-static int extract_embedded_file(const char* path, const unsigned char* data, unsigned int len) {
-    char tmp[384];
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
-    int fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) return -1;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, data + off, len - off);
-        if (w <= 0) break;
-        off += (size_t)w;
-    }
-    close(fd);
-    if (off != len) { unlink(tmp); return -2; }
-    if (rename(tmp, path) != 0) { unlink(tmp); return -3; }
-    chmod(path, 0644);
-    return 0;
-}
-
-/* Materialize the embedded precompiled payload into the normal script scan
- * paths.  Delivery is the APK only; libggx owns and refreshes these files. */
-static void unpack_embedded_payload(void) {
-    static const char* dirs[] = { "/sdcard", "/mnt/shared/MuMuShared", NULL };
-    for (int i = 0; dirs[i]; ++i) {
-        struct stat st; if (stat(dirs[i], &st) != 0) continue;
-        char p[384];
-        snprintf(p, sizeof(p), "%s/太空杀_UI全能版_v18.lua", dirs[i]);
-        int r1 = extract_embedded_file(p, g_sk_boot, g_sk_boot_len);
-        snprintf(p, sizeof(p), "%s/sk_v18.lua", dirs[i]);
-        int r2 = extract_embedded_file(p, g_sk_boot, g_sk_boot_len);
-        snprintf(p, sizeof(p), "%s/sk_v18.luac", dirs[i]);
-        int r3 = extract_embedded_file(p, g_sk_luac, g_sk_luac_len);
-        __android_log_print(ANDROID_LOG_INFO, TAG, "embedded payload %s boot=%d luac=%d", dirs[i], r1 ? r1 : r2, r3);
-    }
-}
-
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     (void)reserved;
     g_vm = vm;
@@ -386,8 +350,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
      * injection; every other host uses the LuaJava/native JNI path. */
     const char* role = "rlgg";
     if (strcmp(cmdbuf, "com.tprmc.l") == 0) role = "gg";
-
-    unpack_embedded_payload();
 
     char dir[256], helper[320], tmphelper[360], cmd[1200];
     snprintf(dir, sizeof(dir), "/data/user/0/%s/cache", cmdbuf);

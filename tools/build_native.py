@@ -92,22 +92,6 @@ def main():
         f.write(f"static const unsigned int ggx_lua_bridge_dex_len = {len(dex_bytes)};\n#endif\n")
     print(f"embedded Lua bridge dex {len(dex_bytes)} bytes")
 
-    # Embed the precompiled script launcher and LuaJ chunk.  They are unpacked
-    # by libggx at host startup; no loose script/luac needs to be shipped.
-    boot_path = ROOT.parent / "space_kill_ui" / "boot_compiled.lua"
-    luac_path = ROOT.parent / "space_kill_ui" / "dist" / "sk_v18.luac"
-    if not boot_path.exists() or not luac_path.exists():
-        raise SystemExit(f"missing embedded script payload: {boot_path} / {luac_path}")
-    boot_bytes = boot_path.read_bytes(); luac_bytes = luac_path.read_bytes()
-    sh = build / "sk_payload_bin.h"
-    with sh.open("w", newline="\n") as f:
-        f.write("#ifndef SK_PAYLOAD_BIN_H\n#define SK_PAYLOAD_BIN_H\n")
-        f.write("static const unsigned char g_sk_boot[] = {" + ",".join(map(str, boot_bytes)) + "};\n")
-        f.write(f"static const unsigned int g_sk_boot_len = {len(boot_bytes)};\n")
-        f.write("static const unsigned char g_sk_luac[] = {" + ",".join(map(str, luac_bytes)) + "};\n")
-        f.write(f"static const unsigned int g_sk_luac_len = {len(luac_bytes)};\n#endif\n")
-    print(f"embedded script payload boot={len(boot_bytes)} luac={len(luac_bytes)} bytes")
-
     # Generate embedded helper array exactly as ggx_launch.c expects.
     a = helpers["arm64-v8a"].read_bytes()
     b = helpers["armeabi-v7a"].read_bytes()
