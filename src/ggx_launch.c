@@ -181,16 +181,20 @@ static int ggx_sock_request_uid(int uid, const char* cmd, char* out, int outcap,
         off += (size_t)w;
     }
     free(msg);
-    int used = 0;
+    int used = 0, timed_out = 0;
     while (used < outcap - 1) {
         char ch;
         ssize_t n = recv(fd, &ch, 1, 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) timed_out = 1;
+            break;
+        }
         if (ch == '\n') break;
         if (ch != '\r') out[used++] = ch;
     }
     out[used] = 0;
     close(fd);
+    if (used == 0 && timed_out) return -2;
     return used;
 }
 
@@ -202,8 +206,20 @@ static int ggx_sock_request_uid(int uid, const char* cmd, char* out, int outcap,
  * pid > 0 is forwarded as HOOK_REQ <pid> <cmd> to the in-game ARM64 agent. */
 static jstring jni_rpc(JNIEnv* env, jint pid, jstring jcmd) {
     if (!jcmd) return NULL;
-    const char* s = (*env)->GetStringUTFChars(env, jcmd, NULL);
-    if (!s) return NULL;
+    const char* raw = (*env)->GetStringUTFChars(env, jcmd, NULL);
+    if (!raw) return NULL;
+    const char* s = raw;
+    int timeout_ms = 120000;
+    if (s[0] == '@') {
+        char* ep = NULL;
+        long tv = strtol(s + 1, &ep, 10);
+        if (ep != s + 1 && *ep == ' ') {
+            if (tv < 50) tv = 50;
+            if (tv > 120000) tv = 120000;
+            timeout_ms = (int)tv;
+            s = ep + 1;
+        }
+    }
     char req[8192];
     if (strncmp(s, "HELPER ", 7) == 0) {
         snprintf(req, sizeof(req), "%s", s + 7);
@@ -214,9 +230,10 @@ static jstring jni_rpc(JNIEnv* env, jint pid, jstring jcmd) {
     }
     char* out = (char*)malloc(131072);
     if (!out) { (*env)->ReleaseStringUTFChars(env, jcmd, s); return NULL; }
-    int n = ggx_sock_request_uid(g_host_uid, req, out, 131072, 120000);
-    (*env)->ReleaseStringUTFChars(env, jcmd, s);
-    if (n < 0) snprintf(out, 131072, "ERR:helper-socket uid=%d", g_host_uid);
+    int n = ggx_sock_request_uid(g_host_uid, req, out, 131072, timeout_ms);
+    (*env)->ReleaseStringUTFChars(env, jcmd, raw);
+    if (n == -2) snprintf(out, 131072, "ERR:rpc-timeout ms=%d", timeout_ms);
+    else if (n < 0) snprintf(out, 131072, "ERR:helper-socket uid=%d", g_host_uid);
     jstring ret = (*env)->NewStringUTF(env, out);
     free(out);
     return ret;

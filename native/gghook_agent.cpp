@@ -562,7 +562,7 @@ static void handle_cmd(char *line) {
     if (shst == 1) snprintf(arming, sizeof(arming), "shadowhook-upstream-2.0.1");
     else if (shst == 2) snprintf(arming, sizeof(arming), "shadowhook-init-failed-%d", g_sh_errno.load(std::memory_order_acquire));
     else snprintf(arming, sizeof(arming), "initializing");
-    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-8-unityobj hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
+    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-9 hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
              (unsigned long long)g_event_seq.load(), (unsigned long long)g_hook_calls.load(), arming);
   } else if (sscanf(line, "INTERCEPT_SYM %159s %159s %159s", a, b, c) == 3) {
     install_intercept(nullptr, c, 1, a, b, resp, RESP_CAP);
@@ -791,9 +791,7 @@ static void handle_cmd(char *line) {
     } else {
       uint64_t obj = strtoull(objhex, nullptr, 16);
       void* cls = nullptr;
-      if (!strcmp(clsname, "@obj")) {
-        if (obj > 0x10000) memcpy(&cls, (void*)(uintptr_t)obj, 8);
-      } else cls = i2_find_class(clsname);
+      cls = i2_find_class(clsname);
       const void* method = cls ? g_i2.class_get_method_from_name(cls, mname, argc) : nullptr;
       if (!cls || !method) {
         snprintf(resp, RESP_CAP, "ERR il2cpp-call method cls=%p method=%p argc=%d\n", cls, method, argc);

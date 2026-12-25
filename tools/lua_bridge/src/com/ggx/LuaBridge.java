@@ -77,7 +77,18 @@ public class LuaBridge extends VarArgFunction {
     private static String callHost(String cmd) throws Exception {
         resolve();
         if (sNative == null) return "ERR:jni-resolve " + sError;
-        Object res = sNative.invoke(null, Integer.valueOf(0), "HELPER " + (cmd == null ? "" : cmd));
+        String c = cmd == null ? "" : cmd;
+        String arg;
+        if (c.startsWith("@")) {
+            /* Keep the timeout stamp before HELPER so the native RPC layer can
+             * parse @<ms> first and still route the rest to the helper. */
+            int sp = c.indexOf(' ');
+            if (sp > 1) arg = c.substring(0, sp + 1) + "HELPER " + c.substring(sp + 1);
+            else arg = "HELPER " + c;
+        } else {
+            arg = "HELPER " + c;
+        }
+        Object res = sNative.invoke(null, Integer.valueOf(0), arg);
         return res == null ? "" : String.valueOf(res);
     }
 

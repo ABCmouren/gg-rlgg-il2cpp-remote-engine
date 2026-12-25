@@ -72,9 +72,13 @@
 
 helper 侧的通用转发：
 
-- `HOOK_INJECT <pkg|pid>`：纯 ARM64 自注入并等待 PONG；
+- `HOOK_INJECT <pkg|pid>`：同步注入并等待 PONG（供命令行脚本使用，失败时不会按 HOME 或重启目标 App）；
+- `HOOK_INJECT_ASYNC <pkg|pid>`：在 helper 后台线程执行注入并立即返回 `OK inject-async`，邮箱保持可用；
+- `HOOK_INJECT_STATUS`：查询后台注入状态 `state=0/1/2/3`（空闲/进行中/成功/失败）、PID 与诊断文本；
 - `HOOK_REQ <target> <agent命令>`：转发到 agent 并返回文本响应；
 - `HOOK_POLL <target> <since> [max]`：取 agent 原始事件，不再做任何业务字段解码。
+
+注入器优先改写 libunity 的数据 GOT 槽指向一次性代码洞，由下一次正常 PLT 调用触发 `dlopen`；PLT 指令本身保持不动。代码洞、libc 入口和被动 `nativePause` 仅作为后备候选，全程不发送 HOME 键、不启动 launcher，也不重启游戏。
 
 ## 通用 Hook ABI
 

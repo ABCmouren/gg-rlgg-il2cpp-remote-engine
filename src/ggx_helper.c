@@ -1907,6 +1907,13 @@ static int g_hk_maps_truncated = 0;
 static int g_hk_arm_guest = 0;
 static int g_hk_inject_pid = 0;
 static uint64_t g_hk_cave_addr = 0;
+/* One injection at a time. Async injection runs on its own thread so the
+ * helper mailbox stays responsive while the target is scanned/armed. */
+static volatile int g_inject_busy = 0;
+static volatile int g_bg_inject_state = 0; /* 0 idle, 1 running, 2 ok, 3 failed */
+static volatile int g_bg_inject_pid = 0;
+static char g_bg_inject_msg[1024] = {0};
+static pthread_mutex_t g_bg_inject_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static const char* hk_base_name(const char* p){ const char* b=p; for(const char* q=p;*q;q++) if(*q=='/') b=q+1; return b; }
 
@@ -2143,34 +2150,40 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
     int have_any=0; for(int c=0;c<8;c++){ if(!cand[c].off)continue; if(!cand[c].off)continue; uint64_t g=hk_scan_ptr(memfd,pid,cand[c].addr); if(g){cand[c].got=g;have_any=1;} }
     if(!have_any){snprintf(detail,dcap,"libunity-got-not-found");close(memfd);return -1;}
     size_t plen=strlen(agent_path)+1; size_t needed=0x90+plen+16; uint64_t cave=hk_find_code_cave(memfd,needed); if(!cave){snprintf(detail,dcap,"code-cave-not-found need=%zu",needed);close(memfd);return -1;}
+    uint64_t guard=hk_find_guard_word(memfd);
     unsigned char* img=(unsigned char*)calloc(1,needed+32); if(!img){close(memfd);return -1;}
     char tried[256]={0};
-    for(int c=0;c<8;c++){
-        if(!cand[c].got)continue;
-        uint64_t got_addr=cand[c].got, orig_func=cand[c].addr;
-        uint64_t stub=hk_find_plt_stub(memfd,got_addr); if(!stub)continue;
-        uint64_t verify=0; if(hk_pread_full(memfd,&verify,8,got_addr)!=0||verify!=orig_func){continue;}
-        memset(img,0,needed+32);
-        uint32_t code[21]={0xd503245fu,0xd10183ffu,0xa90007e0u,0xa9010fe2u,0xa90217e4u,0xa9031fe6u,0xf90023e8u,0xf90027feu,0x58000240u,0xd2800041u,0x580001d0u,0xd63f0200u,0xf94023e8u,0xa9431fe6u,0xa94217e4u,0xa9410fe2u,0xa94007e0u,0xf94027feu,0x910183ffu,0x58000070u,0xd61f0200u};
-        memcpy(img,code,sizeof(code)); uint64_t path_addr=cave+0x70, dl_addr=dlopen_addr;
-        memcpy(img+0x58,&orig_func,8); memcpy(img+0x60,&dl_addr,8); memcpy(img+0x68,&path_addr,8); memcpy(img+0x70,agent_path,plen);
-        if(hk_pwrite_full(memfd,img,0x70+plen,cave)!=0){snprintf(detail,dcap,"cave-write-failed cave=0x%llx",(unsigned long long)cave);free(img);close(memfd);return -1;}
-        unsigned char tmp[320]={0}; if(hk_pread_full(memfd,tmp,0x70+plen,cave)!=0||memcmp(tmp,img,0x70+plen)!=0){snprintf(detail,dcap,"cave-verify-failed");free(img);close(memfd);return -1;}
-        int64_t delta=(int64_t)(cave-stub); if((delta&3)||delta/4<(INT32_C(-33554432))||delta/4>INT32_C(33554431))continue;
-        uint32_t orig_insn=0; if(hk_pread_full(memfd,&orig_insn,4,stub)!=0)continue;
-        uint32_t branch=0x14000000u|((uint32_t)(delta/4)&0x03ffffffu);
-        if(hk_pwrite_full(memfd,&branch,4,stub)!=0)continue;
-        uint32_t rb=0; hk_pread_full(memfd,&rb,4,stub); if(rb!=branch){hk_pwrite_full(memfd,&orig_insn,4,stub);continue;}
-        char pong[512]={0}; rc=hk_ping_wait(pid,pong,sizeof(pong),3500);
-        hk_pwrite_full(memfd,&orig_insn,4,stub);
-        usleep(100000);
-        if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,cand[c].name,sizeof(tried)-strlen(tried)-1);
-        if(rc==0){ snprintf(detail,dcap,"%s plt=0x%llx cave=0x%llx func=%s",pong,(unsigned long long)stub,(unsigned long long)cave,cand[c].name); free(img); close(memfd); return 0; }
+    /* Foreground-safe GOT-pointer trampoline: redirect a data GOT slot used by
+     * libunity's PLT to our one-shot cave. The PLT instruction itself stays
+     * untouched, so this also works when guest code is already translated
+     * (MuMu/Houdini) and never sends HOME or relaunches the target. */
+    if(guard){
+        for(int c=0;c<8;c++){
+            if(!cand[c].got)continue;
+            uint64_t got_addr=cand[c].got, orig_func=cand[c].addr;
+            uint64_t stub=hk_find_plt_stub(memfd,got_addr); if(!stub)continue;
+            uint64_t verify=0; if(hk_pread_full(memfd,&verify,8,got_addr)!=0||verify!=orig_func){continue;}
+            memset(img,0,needed+32);
+            uint32_t code2[27]={0xd503245fu,0xd10183ffu,0xa90007e0u,0xa9010fe2u,0xa90217e4u,0xa9031fe6u,0xf90023e8u,0xf90027feu,0x58000289u,0xb940012au,0x350000eau,0x5280002au,0xb900012au,0x580002a0u,0xd2800041u,0x58000230u,0xd63f0200u,0xf94023e8u,0xa9431fe6u,0xa94217e4u,0xa9410fe2u,0xa94007e0u,0xf94027feu,0x910183ffu,0xd503201fu,0x580000b0u,0xd61f0200u};
+            memcpy(img,code2,sizeof(code2)); uint64_t enter=orig_func,dl_addr=dlopen_addr,path_addr=cave+0x90;
+            memcpy(img+0x70,&guard,8); memcpy(img+0x78,&enter,8); memcpy(img+0x80,&dl_addr,8); memcpy(img+0x88,&path_addr,8); memcpy(img+0x90,agent_path,plen);
+            if(hk_pwrite_full(memfd,img,0x90+plen,cave)!=0)continue;
+            unsigned char tmp[400]={0}; if(hk_pread_full(memfd,tmp,0x90+plen,cave)!=0||memcmp(tmp,img,0x90+plen)!=0)continue;
+            uint32_t zero=0; hk_pwrite_full(memfd,&zero,4,guard);
+            uint64_t cave_ptr=cave;
+            if(hk_pwrite_full(memfd,&cave_ptr,8,got_addr)!=0)continue;
+            uint64_t rb=0; hk_pread_full(memfd,&rb,8,got_addr); if(rb!=cave_ptr){hk_pwrite_full(memfd,&orig_func,8,got_addr);continue;}
+            char pong[512]={0}; rc=hk_ping_wait(pid,pong,sizeof(pong),1200);
+            hk_pwrite_full(memfd,&orig_func,8,got_addr);
+            hk_pwrite_full(memfd,&zero,4,guard);
+            usleep(100000);
+            if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,cand[c].name,sizeof(tried)-strlen(tried)-1);
+            if(rc==0){ snprintf(detail,dcap,"%s got=0x%llx plt=0x%llx cave=0x%llx func=%s",pong,(unsigned long long)got_addr,(unsigned long long)stub,(unsigned long long)cave,cand[c].name); free(img); close(memfd); return 0; }
+        }
     }
     {
-        uint64_t guard=hk_find_guard_word(memfd);
         uint64_t jni_pause=hk_find_jni_fn(memfd,unity_base,"nativePause");
-        struct { uint64_t off; uint64_t addr; const char* name; } ec[9]={{0,jni_pause,"nativePause-jni"},{0x15db6b4ULL,il2cpp_base?il2cpp_base+0x15db6b4ULL:0,"hybrid-interp-entry"},{off_mtx,libc_base+off_mtx,"pthread_mutex_lock-entry"},{off_pth,libc_base+off_pth,"pthread_getspecific-entry"},{off_clock,libc_base+off_clock,"clock_gettime-entry"},{off_malloc,libc_base+off_malloc,"malloc-entry"},{off_free,libc_base+off_free,"free-entry"},{off_gtod,libc_base+off_gtod,"gettimeofday-entry"},{off_gettid,libc_base+off_gettid,"gettid-entry"}};
+        struct { uint64_t off; uint64_t addr; const char* name; } ec[9]={{0x15db6b4ULL,il2cpp_base?il2cpp_base+0x15db6b4ULL:0,"hybrid-interp-entry"},{off_mtx,libc_base+off_mtx,"pthread_mutex_lock-entry"},{off_pth,libc_base+off_pth,"pthread_getspecific-entry"},{off_clock,libc_base+off_clock,"clock_gettime-entry"},{off_malloc,libc_base+off_malloc,"malloc-entry"},{off_free,libc_base+off_free,"free-entry"},{off_gtod,libc_base+off_gtod,"gettimeofday-entry"},{off_gettid,libc_base+off_gettid,"gettid-entry"},{0,jni_pause,"nativePause-jni"}};
         if(guard){
             for(int e=0;e<9;e++){
                 if(!ec[e].addr)continue;
@@ -2187,11 +2200,12 @@ static int hk_inject_got(int pid,const char* agent_path,char* detail,size_t dcap
                 if(hk_pwrite_full(memfd,&branch,4,F)!=0)continue;
                 uint32_t rb=0; hk_pread_full(memfd,&rb,4,F); if(rb!=branch){hk_pwrite_full(memfd,&insn0,4,F);continue;}
                 char pong[512]={0};
-                if(e==0){ system("/system/bin/input keyevent 3 >/dev/null 2>&1"); rc=hk_ping_wait(pid,pong,sizeof(pong),5000); }
-                else rc=hk_ping_wait(pid,pong,sizeof(pong),3500);
+                /* Foreground-safe bootstrap: never send HOME or relaunch the game. Hot
+                 * interpreter/libc entries fire while the target keeps running; the
+                 * nativePause entry is only a last-resort passive candidate. */
+                rc=hk_ping_wait(pid,pong,sizeof(pong),900);
                 uint32_t gseen=0; hk_pread_full(memfd,&gseen,4,guard);
                 hk_pwrite_full(memfd,&insn0,4,F); hk_pwrite_full(memfd,&zero,4,guard); usleep(100000);
-                if(e==0){ char pk[160]={0}; if(hk_pkg_of_pid(pid,pk,sizeof(pk))==0){ char mc[360]; snprintf(mc,sizeof(mc),"/system/bin/monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1",pk); system(mc); } sleep(1); }
                 if(tried[0])strncat(tried,",",sizeof(tried)-strlen(tried)-1); strncat(tried,ec[e].name,sizeof(tried)-strlen(tried)-1); if(gseen)strncat(tried,"*",sizeof(tried)-strlen(tried)-1);
                 if(rc==0){ snprintf(detail,dcap,"%s entry=0x%llx cave=0x%llx guard=0x%llx func=%s",pong,(unsigned long long)F,(unsigned long long)cave,(unsigned long long)guard,ec[e].name); free(img); close(memfd); return 0; }
             }
@@ -2209,12 +2223,67 @@ static int hk_poll(const char* target,unsigned long long since,int maxn,char* re
     if(n<=0){snprintf(resp,cap,"ERR hook-no-response pid=%d\n",pid);free(raw);return -1;}
     snprintf(resp,cap,"%s\n",raw); free(raw); return 0;
 }
+struct HkInjectJob { int pid; char agent[360]; };
+static void hk_bg_store_result(int state, int pid, const char* msg) {
+    pthread_mutex_lock(&g_bg_inject_mu);
+    g_bg_inject_pid = pid;
+    snprintf(g_bg_inject_msg, sizeof(g_bg_inject_msg), "%s", msg ? msg : "");
+    __atomic_store_n(&g_bg_inject_state, state, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_inject_busy, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_bg_inject_mu);
+}
+static void* hk_inject_worker(void* arg) {
+    struct HkInjectJob* job = (struct HkInjectJob*)arg;
+    char detail[768] = {0};
+    int rc = hk_inject_got(job->pid, job->agent, detail, sizeof(detail));
+    unlink(job->agent);
+    char msg[1024] = {0};
+    if (rc == 0) snprintf(msg, sizeof(msg), "OK injected pid=%d agent=arm64 %s", job->pid, detail);
+    else snprintf(msg, sizeof(msg), "ERR hook-inject pid=%d %s", job->pid, detail);
+    __android_log_print(rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, TAG, "async-inject %s", msg);
+    hk_bg_store_result(rc == 0 ? 2 : 3, job->pid, msg);
+    free(job);
+    return NULL;
+}
 static int hk_hook_inject(const char* target,char* resp,size_t cap){
     int pid=resolve_pid(target); if(pid<=0){snprintf(resp,cap,"ERR hook-pid-not-found %s\n",target);return -1;}
-    char agent[360]={0}; if(hk_write_agent_file(pid,agent,sizeof(agent))!=0){snprintf(resp,cap,"ERR hook-agent-write-failed pid=%d errno=%d\n",pid,errno);return -1;}
+    if(__atomic_exchange_n(&g_inject_busy,1,__ATOMIC_ACQ_REL)){snprintf(resp,cap,"ERR inject-busy pid=%d\n",pid);return -1;}
+    char agent[360]={0}; if(hk_write_agent_file(pid,agent,sizeof(agent))!=0){__atomic_store_n(&g_inject_busy,0,__ATOMIC_RELEASE);snprintf(resp,cap,"ERR hook-agent-write-failed pid=%d errno=%d\n",pid,errno);return -1;}
     char detail[768]={0}; int rc=hk_inject_got(pid,agent,detail,sizeof(detail));
-    if(rc==0){ unlink(agent); snprintf(resp,cap,"OK injected pid=%d agent=arm64 %s\n",pid,detail); return 0; }
-    unlink(agent); snprintf(resp,cap,"ERR hook-inject pid=%d %s\n",pid,detail); return -1;
+    unlink(agent);
+    __atomic_store_n(&g_inject_busy,0,__ATOMIC_RELEASE);
+    if(rc==0){ snprintf(resp,cap,"OK injected pid=%d agent=arm64 %s\n",pid,detail); return 0; }
+    snprintf(resp,cap,"ERR hook-inject pid=%d %s\n",pid,detail); return -1;
+}
+static int hk_hook_inject_async(const char* target,char* resp,size_t cap){
+    int pid=resolve_pid(target); if(pid<=0){snprintf(resp,cap,"ERR hook-pid-not-found %s\n",target);return -1;}
+    if(__atomic_exchange_n(&g_inject_busy,1,__ATOMIC_ACQ_REL)){
+        int st=__atomic_load_n(&g_bg_inject_state,__ATOMIC_ACQUIRE);
+        int bp=__atomic_load_n(&g_bg_inject_pid,__ATOMIC_ACQUIRE);
+        snprintf(resp,cap,"OK inject-async already-running state=%d pid=%d\n",st,bp>0?bp:pid);
+        return 0;
+    }
+    char agent[360]={0};
+    if(hk_write_agent_file(pid,agent,sizeof(agent))!=0){__atomic_store_n(&g_inject_busy,0,__ATOMIC_RELEASE);snprintf(resp,cap,"ERR hook-agent-write-failed pid=%d errno=%d\n",pid,errno);return -1;}
+    struct HkInjectJob* job=(struct HkInjectJob*)calloc(1,sizeof(*job));
+    if(!job){unlink(agent);__atomic_store_n(&g_inject_busy,0,__ATOMIC_RELEASE);snprintf(resp,cap,"ERR inject-oom\n");return -1;}
+    job->pid=pid; snprintf(job->agent,sizeof(job->agent),"%s",agent);
+    pthread_mutex_lock(&g_bg_inject_mu);
+    g_bg_inject_pid=pid; g_bg_inject_msg[0]=0;
+    __atomic_store_n(&g_bg_inject_state,1,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_bg_inject_mu);
+    pthread_t th; int prc=pthread_create(&th,NULL,hk_inject_worker,job);
+    if(prc!=0){ free(job); unlink(agent); hk_bg_store_result(3,pid,"ERR inject-thread-create"); snprintf(resp,cap,"ERR inject-thread-create\n"); return -1; }
+    pthread_detach(th);
+    snprintf(resp,cap,"OK inject-async started pid=%d\n",pid); return 0;
+}
+static void hk_hook_inject_status(char* resp,size_t cap){
+    pthread_mutex_lock(&g_bg_inject_mu);
+    int st=g_bg_inject_state, pid=g_bg_inject_pid;
+    char msg[1024]={0}; snprintf(msg,sizeof(msg),"%s",g_bg_inject_msg);
+    pthread_mutex_unlock(&g_bg_inject_mu);
+    int busy=__atomic_load_n(&g_inject_busy,__ATOMIC_ACQUIRE);
+    snprintf(resp,cap,"OK inject-status state=%d busy=%d pid=%d msg=%s\n",st,busy,pid,msg);
 }
 static void hk_hook_req(const char* target,const char* cmd,char* resp,size_t cap){
     int pid=resolve_pid(target); if(pid<=0){snprintf(resp,cap,"ERR hook-pid-not-found %s\n",target);return;}
@@ -2296,6 +2365,16 @@ static void handle_cmd(const char* line, char* resp, size_t cap) {
     resp[0] = 0;
 
 #if defined(GGX_HAVE_GGHOOK)
+    if (strncmp(line, "HOOK_INJECT_ASYNC ", 18) == 0) {
+        char target[128] = {0};
+        if (sscanf(line, "HOOK_INJECT_ASYNC %127s", target) == 1) hk_hook_inject_async(target, resp, cap);
+        else snprintf(resp, cap, "ERR hook-args\n");
+        return;
+    }
+    if (strcmp(line, "HOOK_INJECT_STATUS") == 0) {
+        hk_hook_inject_status(resp, cap);
+        return;
+    }
     if (strncmp(line, "HOOK_INJECT ", 12) == 0) {
         char target[128] = {0};
         if (sscanf(line, "HOOK_INJECT %127s", target) == 1) hk_hook_inject(target, resp, cap);

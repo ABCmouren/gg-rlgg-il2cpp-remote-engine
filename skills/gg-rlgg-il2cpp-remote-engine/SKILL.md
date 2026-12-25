@@ -376,12 +376,13 @@ Expected in-app result: first INFO line shows `role=GG` or `role=RLGG` and priva
 
 代理内部细节：
 
-- `HOOK_INJECT <pkg|pid>`：解析目标 PID；将内嵌 ARM64 agent 临时写到目标 cache 的 `.gghook_agent_<pid>.so`；通过 ARM64 GOT/代码洞跳板加载并等待 PONG；成功后 unlink 临时文件。成功形如 `OK injected pid=<pid> agent=arm64 PONG pid=<pid> version=generic-4 hooks=0 events=0 calls=0 arming=shadowhook-upstream-2.0.1 entry=0x... cave=0x... guard=0x... func=...`。不同目标启动时机可能走 `hybrid-interp-entry`、`nativePause-jni` 或某个 PLT/入口；注入是异步等待，某些启动时机耗时超过 10 秒。
+- `HOOK_INJECT <pkg|pid>`：解析目标 PID；将内嵌 ARM64 agent 临时写到目标 cache 的 `.gghook_agent_<pid>.so`；优先改写 libunity 内被 PLT 使用的数据 GOT 槽指向一次性代码洞，下一次正常函数调用即触发 dlopen，PLT 指令不修改；成功后 unlink 临时文件。全程不发送 HOME 键、不启动 launcher、不重启目标 App。代码洞/libc 入口/passive nativePause 仅作后备候选。
+- `HOOK_INJECT_ASYNC <pkg|pid>` / `HOOK_INJECT_STATUS`：helper 后台线程注入并立即返回，邮箱仍可响应短 PING/状态查询；Lua 客户端用它们做非阻塞挂接，旧固定 120 秒 socket 超时由 `@<ms> <cmd>` 前缀覆盖。
 - `HOOK_REQ <target> <agent command>`：`<target>` 是包名或数字 PID；后面整行原样转发。例：`HOOK_REQ com.je.skgame PROXY_SYM libc.so getpid demo_getpid`。
 - `HOOK_POLL <target> <since> [max]`：等价的原始事件接口，内部发 `EVENTS <since> <max>`；`max<=0` 或 `>192` 会被 agent 改成 96。适合只需要事件轮询时使用。
 - `HOOK_PING <target>`：内部发 `PING`；用于确认 agent 是否在线和读取全局计数。
 - helper 对 agent 的多行响应会把 `\n`/`\r` 压成 `|` 后放入宿主 `.ggx_resp_*`。所以通过 `HOOK_REQ ... EVENTS` 或 `HOOK_POLL` 读到的是一条用 `|` 分隔的文本：`OK events=... from=...|E kind=...|...|END ...`；直接读 agent 的 `.gghook_resp` 才是真正换行。
-- 宿主 helper 邮箱一次只处理一条命令；`HOOK_INJECT` 未完成时不要重复轰入多个请求。agent 邮箱也只做单线程顺序处理。
+- 同步 `HOOK_INJECT` 未完成时 helper 邮箱会等待；脚本侧应优先用 `HOOK_INJECT_ASYNC` 并短轮询 `HOOK_INJECT_STATUS`/`HOOK_PING`。agent 邮箱只做单线程顺序处理。
 
 ### 9.3 开发机 CLI 快速开始（`tools/hook_ctl.py`）
 
@@ -655,5 +656,4 @@ MuMu Houdini ARM64 guest、目标 `com.je.skgame` 上，用修复后的 RLGG v61
 - 两边的 `SELFTEST`/`SELFTEST_PROXY` 均 `result=42 calls=1`，事件分别有 `x=28,2,...` 与 `r0=2a`。
 
 排查顺序：`ps -A | grep ggx_server` 看宿主 helper → `logcat -s GGHookCore GGXLaunch` 看 agent 初始化 → `HOOK_PING <target>` 看 agent 是否在线、`hooks/events/calls` 是否变化 → `HOOKS` 看槽位与命中数 → `EVENTS <T> <n>` 看原始事件。若 `.ggx_resp` 缺失，先确认宿主 app 已启动且 role/suffix 正确；若 `HOOK_INJECT` 长时间无响应，确认目标 PID 仍存活、等待已有注入结束，不要同时发多条命令。
-
 
