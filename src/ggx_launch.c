@@ -396,33 +396,9 @@ static jstring host_native_entry(JNIEnv* env, jclass cls, jint pid, jstring cmd)
     return jni_rpc(env, pid, cmd);
 }
 
-static jclass find_host_application_class(JNIEnv* env, const char* pkg) {
-    char path[256];
-    size_t n = pkg ? strlen(pkg) : 0;
-    if (n == 0 || n + 16 >= sizeof(path)) return NULL;
-    for (size_t i = 0; i < n; ++i) path[i] = (pkg[i] == '.') ? '/' : pkg[i];
-    strcpy(path + n, "/Application");
-    jclass c = (*env)->FindClass(env, path);
-    if (c) return c;
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    /* Fallback for hosts whose Application subclass is not named *.Application:
-     * ActivityThread.currentActivityThread().getApplication().getClass(). */
-    jclass at = (*env)->FindClass(env, "android/app/ActivityThread");
-    if (!at) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return NULL; }
-    jmethodID cur = (*env)->GetStaticMethodID(env, at, "currentActivityThread", "()Landroid/app/ActivityThread;");
-    jobject th = cur ? (*env)->CallStaticObjectMethod(env, at, cur) : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); th = NULL; }
-    jmethodID ga = th ? (*env)->GetMethodID(env, at, "getApplication", "()Landroid/app/Application;") : NULL;
-    jobject app = (ga && th) ? (*env)->CallObjectMethod(env, th, ga) : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); app = NULL; }
-    jclass c2 = app ? (*env)->GetObjectClass(env, app) : NULL;
-    if (app) (*env)->DeleteLocalRef(env, app);
-    if (th) (*env)->DeleteLocalRef(env, th);
-    (*env)->DeleteLocalRef(env, at);
-    return c2;
-}
+static int g_lazy_host_load = 0;
 
-static int register_on_application_class(JNIEnv* env, jclass app, const char* label) {
+static int register_on_application(JNIEnv* env, jclass app, const char* label) {
     if (!app) return 0;
     const char* sig = "(ILjava/lang/String;)Ljava/lang/String;";
     JNINativeMethod nms[2];
@@ -439,39 +415,79 @@ static int register_on_application_class(JNIEnv* env, jclass app, const char* la
         __android_log_print(rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, TAG,
                             "JNI register class=%s methods=%d rc=%d", label ? label : "?", cnt, rc);
         return rc == 0 ? cnt : 0;
+    } else {
+        __android_log_print(ANDROID_LOG_WARN, TAG, "JNI register class=%s: no nativeAgentCommand/nativeModule", label ? label : "?");
     }
     return 0;
 }
 
+/* Runtime Application lookup for virtual-app containers and renamed hosts. */
+static jclass find_runtime_application_class(JNIEnv* env) {
+    jclass at = (*env)->FindClass(env, "android/app/ActivityThread");
+    if (!at) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return NULL; }
+    jmethodID cur = (*env)->GetStaticMethodID(env, at, "currentActivityThread", "()Landroid/app/ActivityThread;");
+    jobject th = cur ? (*env)->CallStaticObjectMethod(env, at, cur) : NULL;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); th = NULL; }
+    jmethodID ga = th ? (*env)->GetMethodID(env, at, "getApplication", "()Landroid/app/Application;") : NULL;
+    jobject app = (ga && th) ? (*env)->CallObjectMethod(env, th, ga) : NULL;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); app = NULL; }
+    jclass c2 = app ? (*env)->GetObjectClass(env, app) : NULL;
+    if (app) (*env)->DeleteLocalRef(env, app);
+    if (th) (*env)->DeleteLocalRef(env, th);
+    (*env)->DeleteLocalRef(env, at);
+    return c2;
+}
+
 static void register_host_natives(JNIEnv* env, const char* pkg) {
-    /* Virtual app frameworks load the target APK through a child ClassLoader.  In
-     * that case /proc/self/cmdline or ActivityThread.getApplication() may name the
-     * container rather than the plugin.  Register on every known host class that
-     * FindClass can resolve in this library's ClassLoader, not just cmdline's app. */
+    /* Prefer the running host's own Application.  Only fall back to other
+     * resolvable host classes when that class is absent or exposes no slot;
+     * this keeps normal root/emulator startup on the legacy path while virtual
+     * frameworks (child ClassLoader) and repackaged hosts still get bound. */
+    if (g_lazy_host_load) {
+        jclass app = find_runtime_application_class(env);
+        if (app) {
+            int ok = register_on_application(env, app, "runtime-application");
+            (*env)->DeleteLocalRef(env, app);
+            if (ok > 0) return;
+        }
+    }
+    if (!g_lazy_host_load && pkg && *pkg) {
+        char path[256];
+        size_t n = strlen(pkg);
+        if (n + 16 < sizeof(path)) {
+            for (size_t i = 0; i < n; ++i) path[i] = (pkg[i] == '.') ? '/' : pkg[i];
+            strcpy(path + n, "/Application");
+            jclass c = (*env)->FindClass(env, path);
+            if (!c && (*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            if (c) {
+                int ok = register_on_application(env, c, path);
+                (*env)->DeleteLocalRef(env, c);
+                if (ok > 0) return;
+            }
+        }
+    }
     static const char* known[] = {
         "com/ABCfuzhu/Application",
         "com/tprmc/l/Application",
         "com/eec6e1e69aeee6f6/Application",
         NULL
     };
-    jclass seen[8]; int ns = 0; int total = 0;
-    for (int i = 0; known[i] && ns < 8; ++i) {
+    for (int i = 0; known[i]; ++i) {
         jclass c = (*env)->FindClass(env, known[i]);
         if (!c) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); continue; }
-        int dup = 0; for (int j = 0; j < ns; ++j) if ((*env)->IsSameObject(env, c, seen[j])) { dup = 1; break; }
-        if (!dup) { seen[ns++] = c; total += register_on_application_class(env, c, known[i]); }
-        else (*env)->DeleteLocalRef(env, c);
+        int ok = register_on_application(env, c, known[i]);
+        (*env)->DeleteLocalRef(env, c);
+        if (ok > 0) return;
     }
-    jclass app = find_host_application_class(env, pkg);
-    if (app) {
-        int dup = 0; for (int j = 0; j < ns; ++j) if ((*env)->IsSameObject(env, app, seen[j])) { dup = 1; break; }
-        if (!dup) { seen[ns++] = app; total += register_on_application_class(env, app, pkg ? pkg : "discovered"); }
-        else { (*env)->DeleteLocalRef(env, app); app = NULL; }
+    if (!g_lazy_host_load) {
+        jclass app = find_runtime_application_class(env);
+        if (app) {
+            int ok = register_on_application(env, app, "runtime-application");
+            (*env)->DeleteLocalRef(env, app);
+            if (ok > 0) return;
+        }
     }
-    if (total == 0) {
-        __android_log_print(ANDROID_LOG_WARN, TAG, "JNI register pkg=%s: no resolvable host Application class", pkg ? pkg : "");
-    }
-    for (int j = 0; j < ns; ++j) (*env)->DeleteLocalRef(env, seen[j]);
+    __android_log_print(ANDROID_LOG_WARN, TAG, "JNI register failed: no Application with nativeAgentCommand/nativeModule (pkg=%s)", pkg ? pkg : "");
 }
 
 static const char* find_su(void) {
@@ -561,16 +577,24 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         setsid();
         if (su) {
             launch_status("trying root pid=%d su=%s", (int)getpid(), su);
-            pid_t root_try = fork();
-            if (root_try == 0) {
-                execl(su, "su", "-c", rootcmd, (char*)0);
-                _exit(127);
-            }
-            if (root_try > 0) {
-                int st = 0;
-                while (waitpid(root_try, &st, 0) < 0 && errno == EINTR) {}
-                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) _exit(0);
-                launch_status("root attempt failed su=%s waitstatus=%d (su exec denied, root denied, or staging failed)", su, st);
+            /* Different root managers accept different su argv forms.  Try the
+             * standard Magisk/APatch form, mount-namespace form, and KernelSU
+             * uid-0 form before giving up.  Each attempt stages atomically. */
+            const char* variants[3] = {"-c", "-mm-c", "0-sh-c"};
+            for (int vi = 0; vi < 3; ++vi) {
+                pid_t root_try = fork();
+                if (root_try == 0) {
+                    if (vi == 0) execl(su, "su", "-c", rootcmd, (char*)0);
+                    else if (vi == 1) execl(su, "su", "-mm", "-c", rootcmd, (char*)0);
+                    else execl(su, "su", "0", "sh", "-c", rootcmd, (char*)0);
+                    _exit(127);
+                }
+                if (root_try > 0) {
+                    int st = 0;
+                    while (waitpid(root_try, &st, 0) < 0 && errno == EINTR) {}
+                    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) _exit(0);
+                    launch_status("root attempt failed variant=%s su=%s waitstatus=%d", variants[vi], su, st);
+                }
             }
         } else {
             /* Last attempt to let a shell discover a root-manager-provided su. */
@@ -597,6 +621,21 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     __android_log_print(ANDROID_LOG_INFO, TAG,
         "launch role=%s pkg=%s uid=%d helper_bytes=%u su=%s mode=staged-root-fallback-uid stage=%s fork=%d mailbox=@ggx_%d",
         role, cmdbuf, g_host_uid, ggx_helper_elf_len, su ? su : "none", stage, (int)ch, g_host_uid);
+    /* Framework lazy-load marker: set by GG Lua only after an UnsatisfiedLinkError.
+     * Normal root/emulator loads never set it, so their legacy binding path is untouched. */
+    {
+        jclass sys = (*env)->FindClass(env, "java/lang/System");
+        if (sys) {
+            jmethodID gp = (*env)->GetStaticMethodID(env, sys, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;");
+            jstring key = (*env)->NewStringUTF(env, "ggx.lazy");
+            jstring val = (gp && key) ? (jstring)(*env)->CallStaticObjectMethod(env, sys, gp, key) : NULL;
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            if (val) { const char* vv = (*env)->GetStringUTFChars(env, val, NULL); if (vv) { g_lazy_host_load = (vv[0] == '1'); (*env)->ReleaseStringUTFChars(env, val, vv); } }
+            if (key) (*env)->DeleteLocalRef(env, key);
+            if (val) (*env)->DeleteLocalRef(env, val);
+            (*env)->DeleteLocalRef(env, sys);
+        } else if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
     register_host_natives(env, cmdbuf);
     if (strcmp(role, "gg") == 0) start_lua_bridge(env);
     return JNI_VERSION_1_6;
