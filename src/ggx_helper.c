@@ -2392,9 +2392,10 @@ static void hk_hook_req(const char* target,const char* cmd,char* resp,size_t cap
 }
 #endif
 
-/* Generic zstd frame decompression for captured game UDP payloads.
- * ZSTD_DECOMP <pid> <hex>: finds the target process's loaded libjelib.so,
- * calls its exported ZSTD_decompress. No game classes/offsets involved. */
+/* Generic zstd frame decompression for captured buffers.
+ * ZSTD_DECOMP <pid> <mapped-library-substring> <hex>: finds the caller-specified
+ * library in the target process and calls its exported ZSTD_decompress.
+ * No implicit library name and no game-specific logic. */
 static int ggx_find_mapped_lib(int pid, const char* needle, char* out, size_t cap) {
     char mp[64]; snprintf(mp, sizeof(mp), "/proc/%d/maps", pid);
     FILE* f = fopen(mp, "r"); if (!f) return -1;
@@ -2418,7 +2419,13 @@ static void ggx_zstd_decomp(const char* args, char* resp, size_t cap) {
     char* endp = NULL;
     long pid = strtol(args, &endp, 10);
     if (!endp || endp == args || pid <= 0) { snprintf(resp, cap, "ERR zstd-args\n"); return; }
-    const char* hx = endp; while (*hx == ' ') hx++;
+    const char* libneedle = endp; while (*libneedle == ' ') libneedle++;
+    const char* sp = strchr(libneedle, ' ');
+    if (!sp || sp == libneedle) { snprintf(resp, cap, "ERR zstd-lib-required\n"); return; }
+    char needle[128]; size_t nl = (size_t)(sp - libneedle);
+    if (nl >= sizeof(needle)) { snprintf(resp, cap, "ERR zstd-lib-too-long\n"); return; }
+    memcpy(needle, libneedle, nl); needle[nl] = 0;
+    const char* hx = sp; while (*hx == ' ') hx++;
     size_t hl = strlen(hx);
     if ((hl & 1) || hl < 8 || hl > 16000) { snprintf(resp, cap, "ERR zstd-hex\n"); return; }
     size_t sl = hl / 2;
@@ -2431,8 +2438,8 @@ static void ggx_zstd_decomp(const char* args, char* resp, size_t cap) {
         src[i] = (unsigned char)v;
     }
     char libpath[768] = {0};
-    if (ggx_find_mapped_lib((int)pid, "libjelib.so", libpath, sizeof(libpath)) != 0) {
-        free(src); snprintf(resp, cap, "ERR zstd-lib-not-mapped pid=%ld\n", pid); return;
+    if (ggx_find_mapped_lib((int)pid, needle, libpath, sizeof(libpath)) != 0) {
+        free(src); snprintf(resp, cap, "ERR zstd-lib-not-mapped pid=%ld lib=%s\n", pid, needle); return;
     }
     void* h = dlopen(libpath, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { const char* e = dlerror(); snprintf(resp, cap, "ERR zstd-dlopen %s\n", e ? e : "null"); free(src); return; }

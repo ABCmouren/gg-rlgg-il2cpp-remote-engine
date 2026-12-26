@@ -31,6 +31,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 #define MAX_HOOKS 64
 #define MAX_PROXY_SLOTS 16
+#define MAX_RX_RULES 8
 #define MAX_EVENTS 2048
 #define RESP_CAP 49152
 #define KIND_INTERCEPT 1
@@ -50,14 +51,23 @@ struct HookSlot {
   std::atomic<unsigned long long> drop_mask;
   std::atomic<unsigned long long> drop_ret;
   std::atomic<unsigned long long> drop_hits;
-  /* Inbound receive filter (used with a proxy on libUdpRecv-style functions).
-   * After the original recv succeeds, optionally drop whole packets or strip
-   * entries whose scene id equals rx_scene from batch movement messages. */
-  std::atomic<int> rx_on;
-  std::atomic<unsigned> rx_mod;
-  std::atomic<unsigned> rx_batch;
-  std::atomic<unsigned> rx_single;
-  std::atomic<unsigned> rx_scene;
+  /* Generic post-call packet rules. All semantics (argument indices, header
+   * match, protobuf varint fields, filter values) are supplied at runtime by
+   * the caller; the agent embeds no game protocol definitions. */
+  struct RxRule {
+    std::atomic<int> on;
+    std::atomic<unsigned long long> ret_val;
+    std::atomic<int> buf_arg;
+    std::atomic<int> len_arg;
+    std::atomic<int> hdr_off;
+    std::atomic<int> hdr_len;
+    std::atomic<unsigned long long> hdr_val;
+    std::atomic<int> action;      /* 0=drop whole datagram, 1=strip matching records */
+    std::atomic<unsigned> rec_field;
+    std::atomic<unsigned> eq_field;
+    std::atomic<unsigned long long> eq_value;
+    std::atomic<unsigned> nz_field;
+  } rx_rules[MAX_RX_RULES];
   std::atomic<unsigned long long> rx_dropped;
 };
 
@@ -161,10 +171,12 @@ static int pb_skip_value(const unsigned char *b, size_t len, size_t *pos, int wi
   if (wire == 5) { if (*pos + 4 > len) return 0; *pos += 4; return 1; }
   return 0;
 }
-static int pb_msgmove_info(const unsigned char *b, size_t len, uint32_t *scene, int *is_teleport) {
+/* Generic protobuf-wire helpers for caller-defined packet rules. The agent does
+ * not assign meaning to any field number or packet header; all selectors below
+ * are supplied at runtime through PROXY_RX_RULE. */
+static int pb_match_conditions(const unsigned char *b, size_t len, unsigned eq_field, uint64_t eq_value, unsigned nz_field) {
   size_t pos = 0;
-  int got_scene = 0;
-  *is_teleport = 0;
+  int eq_ok = (eq_field == 0), nz_ok = (nz_field == 0);
   while (pos < len) {
     uint64_t tag = 0;
     if (!pb_read_varint(b, len, &pos, &tag)) return 0;
@@ -172,67 +184,89 @@ static int pb_msgmove_info(const unsigned char *b, size_t len, uint32_t *scene, 
     if (wire == 0) {
       uint64_t v = 0;
       if (!pb_read_varint(b, len, &pos, &v)) return 0;
-      if (field == 1) { *scene = (uint32_t)v; got_scene = 1; }
-      else if (field == 5) { *is_teleport = (v != 0); }
+      if (eq_field && field == eq_field) { if (v != eq_value) return 0; eq_ok = 1; }
+      else if (nz_field && field == nz_field && v != 0) nz_ok = 1;
     } else if (!pb_skip_value(b, len, &pos, wire)) return 0;
   }
-  return got_scene;
+  return eq_ok && nz_ok;
 }
-/* Rewrite a MsgGCBatchMove packet in place, removing only self entries marked
- * IsTeleport (server pull-back corrections). Ordinary self echoes are kept so
- * weak-network reconciliation does not amplify corrections; other players are
- * always preserved. */
-static int pb_strip_self_batch(unsigned char *buf, size_t total, uint32_t self_scene) {
-  if (total < 4 || total > 262144) return -1;
-  size_t r = 4, w = 4;
+
+/* Returns 2=drop whole datagram, 1=rewritten in place, 0=no change, -1=header/format mismatch. */
+static int pb_apply_rule(unsigned char *buf, size_t total, uint64_t hdr_val, int hdr_off, int hdr_len,
+                         int action, unsigned rec_field, unsigned eq_field, uint64_t eq_value, unsigned nz_field,
+                         size_t *new_len) {
+  if (!buf || hdr_off < 0 || hdr_len < 1 || hdr_len > 8) return -1;
+  size_t off = (size_t)hdr_off, hl = (size_t)hdr_len;
+  if (off > total || hl > total - off) return -1;
+  uint64_t got = 0;
+  for (size_t i = 0; i < hl; ++i) got = (got << 8) | buf[off + i];
+  uint64_t mask = (hl == 8) ? ~0ULL : ((1ULL << (hl * 8)) - 1ULL);
+  if ((got & mask) != (hdr_val & mask)) return -1;
+  size_t data_start = off + hl;
+  if (action == 0) {
+    if (pb_match_conditions(buf + data_start, total - data_start, eq_field, eq_value, nz_field)) return 2;
+    return 0;
+  }
+  if (action != 1 || rec_field == 0) return -1;
+  /* Pass 1: validate and count without mutating a malformed packet. */
+  size_t r = data_start, kept = data_start; int removed = 0;
   while (r < total) {
     size_t start = r; uint64_t tag = 0;
     if (!pb_read_varint(buf, total, &r, &tag)) return -1;
     unsigned field = (unsigned)(tag >> 3), wire = (unsigned)(tag & 7);
+    int strip = 0;
     if (wire == 2) {
       uint64_t flen = 0;
       if (!pb_read_varint(buf, total, &r, &flen) || flen > total - r) return -1;
-      size_t data_start = r; r += (size_t)flen;
-      if (field == 1) {
-        uint32_t sc = 0; int tele = 0;
-        if (pb_msgmove_info(buf + data_start, (size_t)flen, &sc, &tele) && sc == self_scene && tele) continue;
-      }
-    } else {
-      if (!pb_skip_value(buf, total, &r, (int)wire)) return -1;
-    }
-    size_t n = r - start;
-    if (w != start) memmove(buf + w, buf + start, n);
-    w += n;
+      size_t ds = r; r += (size_t)flen;
+      if (field == rec_field && pb_match_conditions(buf + ds, (size_t)flen, eq_field, eq_value, nz_field)) strip = 1;
+    } else if (!pb_skip_value(buf, total, &r, (int)wire)) return -1;
+    if (strip) removed = 1; else kept += r - start;
   }
-  return (int)w;
+  if (!removed) return 0;
+  if (kept <= data_start) return 2;
+  /* Pass 2: compact only after the full structure validated. */
+  r = data_start; size_t w = data_start;
+  while (r < total) {
+    size_t start = r; uint64_t tag = 0;
+    if (!pb_read_varint(buf, total, &r, &tag)) return -1;
+    unsigned field = (unsigned)(tag >> 3), wire = (unsigned)(tag & 7);
+    int strip = 0;
+    if (wire == 2) {
+      uint64_t flen = 0;
+      if (!pb_read_varint(buf, total, &r, &flen) || flen > total - r) return -1;
+      size_t ds = r; r += (size_t)flen;
+      if (field == rec_field && pb_match_conditions(buf + ds, (size_t)flen, eq_field, eq_value, nz_field)) strip = 1;
+    } else if (!pb_skip_value(buf, total, &r, (int)wire)) return -1;
+    if (!strip) { size_t n = r - start; if (w != start) memmove(buf + w, buf + start, n); w += n; }
+  }
+  *new_len = w;
+  return 1;
 }
 static int rx_post_filter(HookSlot *s, unsigned long long ret, const unsigned long long args[8]) {
-  if (!s || !s->rx_on.load(std::memory_order_acquire) || ret != 0) return 0;
-  if (args[1] < 0x10000ULL || args[2] < 0x10000ULL) return 0;
-  unsigned char *buf = (unsigned char *)(uintptr_t)args[1];
-  unsigned *plen = (unsigned *)(uintptr_t)args[2];
-  if (!buf || !plen) return 0;
-  unsigned len = *plen;
-  if (len < 4 || len > 262144) return 0;
-  unsigned mod = ((unsigned)buf[0] << 8) | buf[1];
-  unsigned cmd = ((unsigned)buf[2] << 8) | buf[3];
-  if (mod != s->rx_mod.load(std::memory_order_relaxed)) return 0;
-  uint32_t self_scene = (uint32_t)s->rx_scene.load(std::memory_order_relaxed);
-  if (cmd == s->rx_single.load(std::memory_order_relaxed)) {
-    uint32_t sc = 0; int tele = 0;
-    if (pb_msgmove_info(buf + 4, len - 4, &sc, &tele) && sc == self_scene && tele) {
-      s->rx_dropped.fetch_add(1, std::memory_order_relaxed);
-      return 1; /* consume next datagram instead of returning this one */
-    }
-  } else if (cmd == s->rx_batch.load(std::memory_order_relaxed)) {
-    int nl = pb_strip_self_batch(buf, len, self_scene);
-    if (nl >= 4) {
-      if ((unsigned)nl != len) {
-        s->rx_dropped.fetch_add(1, std::memory_order_relaxed);
-        if (nl <= 4) return 1; /* all entries were self moves: consume whole datagram */
-        *plen = (unsigned)nl;
-      }
-    }
+  if (!s) return 0;
+  for (int i = 0; i < MAX_RX_RULES; ++i) {
+    HookSlot::RxRule &r = s->rx_rules[i];
+    if (!r.on.load(std::memory_order_acquire)) continue;
+    if (ret != r.ret_val.load(std::memory_order_relaxed)) continue;
+    int ba = r.buf_arg.load(std::memory_order_relaxed), la = r.len_arg.load(std::memory_order_relaxed);
+    if (ba < 0 || ba >= 8 || la < 0 || la >= 8 || ba == la) continue;
+    if (args[ba] < 0x10000ULL || args[la] < 0x10000ULL) continue;
+    unsigned char *buf = (unsigned char *)(uintptr_t)args[ba];
+    unsigned *plen = (unsigned *)(uintptr_t)args[la];
+    if (!buf || !plen) continue;
+    unsigned len = *plen;
+    if (len < 4 || len > 262144) continue;
+    size_t nl = len;
+    int rc = pb_apply_rule(buf, (size_t)len, r.hdr_val.load(std::memory_order_relaxed),
+                           r.hdr_off.load(std::memory_order_relaxed), r.hdr_len.load(std::memory_order_relaxed),
+                           r.action.load(std::memory_order_relaxed), r.rec_field.load(std::memory_order_relaxed),
+                           r.eq_field.load(std::memory_order_relaxed), r.eq_value.load(std::memory_order_relaxed),
+                           r.nz_field.load(std::memory_order_relaxed), &nl);
+    if (rc < 0) continue; /* header or packet did not match this rule */
+    if (rc == 2) { s->rx_dropped.fetch_add(1, std::memory_order_relaxed); return 1; }
+    if (rc == 1 && nl >= 4 && nl <= len) { s->rx_dropped.fetch_add(1, std::memory_order_relaxed); *plen = (unsigned)nl; }
+    return 0;
   }
   return 0;
 }
@@ -287,11 +321,20 @@ static HookSlot *alloc_slot(int proxy) {
       g_hooks[i].calls.store(0, std::memory_order_relaxed);
       g_hooks[i].drop_on.store(0, std::memory_order_relaxed);
       g_hooks[i].drop_hits.store(0, std::memory_order_relaxed);
-      g_hooks[i].rx_on.store(0, std::memory_order_relaxed);
-      g_hooks[i].rx_mod.store(0, std::memory_order_relaxed);
-      g_hooks[i].rx_batch.store(0, std::memory_order_relaxed);
-      g_hooks[i].rx_single.store(0, std::memory_order_relaxed);
-      g_hooks[i].rx_scene.store(0, std::memory_order_relaxed);
+      for (int r = 0; r < MAX_RX_RULES; ++r) {
+        g_hooks[i].rx_rules[r].on.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].ret_val.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].buf_arg.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].len_arg.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].hdr_off.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].hdr_len.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].hdr_val.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].action.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].rec_field.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].eq_field.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].eq_value.store(0, std::memory_order_relaxed);
+        g_hooks[i].rx_rules[r].nz_field.store(0, std::memory_order_relaxed);
+      }
       g_hooks[i].rx_dropped.store(0, std::memory_order_relaxed);
       g_hooks[i].id = (unsigned)i + 1;
       g_hooks[i].kind = proxy ? KIND_PROXY : KIND_INTERCEPT;
@@ -307,7 +350,7 @@ static HookSlot *alloc_slot(int proxy) {
 static void release_slot(HookSlot *s) {
   if (!s) return;
   s->drop_on.store(0, std::memory_order_release);
-  s->rx_on.store(0, std::memory_order_release);
+  for (int r = 0; r < MAX_RX_RULES; ++r) s->rx_rules[r].on.store(0, std::memory_order_release);
   s->stub = nullptr;
   s->target = nullptr;
   s->label[0] = 0;
@@ -410,7 +453,7 @@ extern "C" __attribute__((visibility("default"))) int gghook_agent_ping() { retu
 
 // ---------------- IL2CPP runtime invoke bridge ----------------
 struct I2Api {
-  void* handle = nullptr; bool ready = false; uintptr_t unity_base = 0; std::string build_id; std::string hot_image; void* domain = nullptr;
+  void* handle = nullptr; bool ready = false; uintptr_t unity_base = 0; std::string build_id; void* domain = nullptr;
   void* (*domain_get)() = nullptr;
   const void** (*domain_get_assemblies)(void*, size_t*) = nullptr;
   void* (*assembly_get_image)(const void*) = nullptr;
@@ -423,15 +466,13 @@ struct I2Api {
   void* (*runtime_invoke)(const void*, void*, void**, void**) = nullptr;
   std::vector<void*> images;
 };
+struct I2CfgSlot { std::string name; uintptr_t rva; };
 static I2Api g_i2;
-static const char kI2UnityBuildId[] = "44ebbda3d2c4b083d56f39d1f48ae792e09ad207";
-struct I2Slot { const char* name; uintptr_t rva; };
-static const I2Slot kI2Slots[] = {
-  {"il2cpp_domain_get",0x185e410},{"il2cpp_domain_get_assemblies",0x185e420},{"il2cpp_assembly_get_image",0x185e278},
-  {"il2cpp_image_get_name",0x185e830},{"il2cpp_class_from_name",0x185e2c8},{"il2cpp_class_get_method_from_name",0x185e320},
-  {"il2cpp_thread_current",0x185e760},{"il2cpp_thread_attach",0x185e768},{"il2cpp_object_unbox",0x185e6a8},
-  {"il2cpp_runtime_invoke",0x185e6f0}
-};
+/* Optional caller-supplied mapping for stripped IL2CPP builds. The agent ships
+ * with no build ids and no RVAs; game-specific layouts are configured from Lua
+ * through IL2CPP_RVA. If no mapping is supplied, exported symbols are used. */
+static std::string g_i2_cfg_build;
+static std::vector<I2CfgSlot> g_i2_cfg;
 static void i2_find_unity() {
   g_i2.build_id.clear();
   dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) -> int {
@@ -470,34 +511,31 @@ static bool i2_is_exec(uintptr_t a) {
   fclose(f); return ok;
 }
 static void* i2_api_sym(const char* name) {
-  if (g_i2.unity_base && g_i2.build_id == kI2UnityBuildId) {
-    for (auto& s : kI2Slots) if (!strcmp(s.name, name)) {
+  if (g_i2.unity_base && !g_i2_cfg_build.empty() && g_i2.build_id == g_i2_cfg_build) {
+    for (auto& s : g_i2_cfg) if (s.name == name) {
+      if (s.rva < 0x1000 || s.rva > 0x40000000ULL) return nullptr;
       void* p = nullptr; memcpy(&p, (void*)(g_i2.unity_base + s.rva), 8);
-      if (p && i2_is_exec((uintptr_t)p)) return p;
-      return nullptr;
+      return (p && i2_is_exec((uintptr_t)p)) ? p : nullptr;
     }
   }
-  return shadowhook_dlsym(g_i2.handle, name);
+  return g_i2.handle ? shadowhook_dlsym(g_i2.handle, name) : nullptr;
 }
 template<class T> static T i2_bind(T& out, const char* name) { out = (T)i2_api_sym(name); return out; }
 #define I2BIND(field,name) i2_bind(g_i2.field,"il2cpp_" name)
 static void i2_refresh_images() {
-  g_i2.images.clear(); g_i2.hot_image.clear();
+  g_i2.images.clear();
   if (!g_i2.domain || !g_i2.domain_get_assemblies || !g_i2.assembly_get_image) return;
   size_t n = 0; const void** arr = g_i2.domain_get_assemblies(g_i2.domain, &n);
   if (!arr || n > 1024) n = n > 1024 ? 1024 : n;
   for (size_t i = 0; i < n; i++) {
-    void* img = g_i2.assembly_get_image(arr[i]); if (!img) continue;
-    g_i2.images.push_back(img);
-    const char* nm = g_i2.image_get_name ? g_i2.image_get_name(img) : nullptr;
-    if (nm && g_i2.class_from_name && g_i2.hot_image.empty() && strstr(nm, "UpdateScript_") && g_i2.class_from_name(img, "", "ModulesManager")) g_i2.hot_image = nm;
+    void* img = g_i2.assembly_get_image(arr[i]); if (img) g_i2.images.push_back(img);
   }
 }
 static bool i2_ensure() {
   if (g_i2.ready) return true;
   i2_find_unity();
   if (!g_i2.handle) g_i2.handle = shadowhook_dlopen("libil2cpp.so");
-  if (!g_i2.handle && g_i2.build_id != kI2UnityBuildId) return false;
+  if (!g_i2.handle) return false;
   I2BIND(domain_get,"domain_get"); I2BIND(domain_get_assemblies,"domain_get_assemblies"); I2BIND(assembly_get_image,"assembly_get_image");
   I2BIND(image_get_name,"image_get_name"); I2BIND(class_from_name,"class_from_name"); I2BIND(class_get_method_from_name,"class_get_method_from_name");
   I2BIND(thread_current,"thread_current"); I2BIND(thread_attach,"thread_attach"); I2BIND(object_unbox,"object_unbox");
@@ -506,7 +544,7 @@ static bool i2_ensure() {
   g_i2.domain = g_i2.domain_get(); if (!g_i2.domain) return false;
   if (g_i2.thread_current && !g_i2.thread_current() && g_i2.thread_attach) g_i2.thread_attach(g_i2.domain);
   i2_refresh_images(); g_i2.ready = true;
-  LOGI("il2cpp invoke api ready build=%s images=%zu hot=%s runtime_invoke=%p", g_i2.build_id.c_str(), g_i2.images.size(), g_i2.hot_image.c_str(), g_i2.runtime_invoke);
+  LOGI("il2cpp invoke api ready build=%s images=%zu runtime_invoke=%p", g_i2.build_id.c_str(), g_i2.images.size(), g_i2.runtime_invoke);
   return true;
 }
 static void* i2_find_class(const char* fullname) {
@@ -522,12 +560,8 @@ static void* i2_find_class(const char* fullname) {
   }
   const char* ns = nsbuf;
   i2_refresh_images();
-  if (!g_i2.hot_image.empty()) {
-    for (void* im : g_i2.images) {
-      const char* nm = g_i2.image_get_name(im); if (nm && g_i2.hot_image == nm) { void* k = g_i2.class_from_name(im, ns, name); if (k) return k; }
-    }
-  }
-  for (void* im : g_i2.images) { void* k = g_i2.class_from_name(im, ns, name); if (k) return k; }
+  /* Prefer most recently loaded images (hot-update assemblies are loaded last), then older ones. */
+  for (size_t i = g_i2.images.size(); i > 0; --i) { void* im = g_i2.images[i - 1]; void* k = g_i2.class_from_name(im, ns, name); if (k) return k; }
   return nullptr;
 }
 #undef I2BIND
@@ -574,7 +608,7 @@ static void handle_cmd(char *line) {
     if (shst == 1) snprintf(arming, sizeof(arming), "shadowhook-upstream-2.0.1");
     else if (shst == 2) snprintf(arming, sizeof(arming), "shadowhook-init-failed-%d", g_sh_errno.load(std::memory_order_acquire));
     else snprintf(arming, sizeof(arming), "initializing");
-    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-10 hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
+    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-11 hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
              (unsigned long long)g_event_seq.load(), (unsigned long long)g_hook_calls.load(), arming);
   } else if (sscanf(line, "INTERCEPT_SYM %159s %159s %159s", a, b, c) == 3) {
     install_intercept(nullptr, c, 1, a, b, resp, RESP_CAP);
@@ -616,31 +650,41 @@ static void handle_cmd(char *line) {
         }
       } else snprintf(resp, RESP_CAP, "ERR proxy-drop-args\n");
     }
-  } else if (strncmp(line, "PROXY_RX_MOVE ", 14) == 0) {
-    unsigned id = 0; char arg[32] = {0};
-    int n = sscanf(line, "PROXY_RX_MOVE %u %31s", &id, arg);
-    if (id < 1 || id > MAX_PROXY_SLOTS) snprintf(resp, RESP_CAP, "ERR rx-filter-id\n");
+  } else if (strncmp(line, "PROXY_RX_RULE ", 14) == 0) {
+    unsigned id = 0, idx = 0; char t1[32] = {0}, t2[32] = {0};
+    int n1 = sscanf(line, "PROXY_RX_RULE %u %31s", &id, t1);
+    if (id < 1 || id > MAX_PROXY_SLOTS) snprintf(resp, RESP_CAP, "ERR rx-rule-id\n");
     else {
       HookSlot *s = &g_hooks[id - 1];
       if (!s->used.load(std::memory_order_acquire) || s->kind != KIND_PROXY) snprintf(resp, RESP_CAP, "ERR not-proxy\n");
-      else if (n == 2 && !strcmp(arg, "OFF")) {
-        s->rx_on.store(0, std::memory_order_release);
-        snprintf(resp, RESP_CAP, "OK rx-move id=%u OFF dropped=%llu\n", id, (unsigned long long)s->rx_dropped.load());
+      else if (n1 == 2 && !strcmp(t1, "OFF")) {
+        for (int i = 0; i < MAX_RX_RULES; ++i) s->rx_rules[i].on.store(0, std::memory_order_release);
+        snprintf(resp, RESP_CAP, "OK rx-rule id=%u OFF dropped=%llu\n", id, (unsigned long long)s->rx_dropped.load(std::memory_order_relaxed));
       } else {
-        unsigned mv = 0, mb = 0, ms = 0, sc = 0;
-        int got = sscanf(line, "PROXY_RX_MOVE %u %u %u %u %u", &id, &mv, &mb, &ms, &sc);
-        if (got < 5) { snprintf(resp, RESP_CAP, "ERR rx-move-args\n"); }
-        else {
-        if (!mv || !mb || !ms || !sc) snprintf(resp, RESP_CAP, "ERR rx-move-args\n");
-        else {
-          s->rx_mod.store(mv, std::memory_order_relaxed);
-          s->rx_batch.store(mb, std::memory_order_relaxed);
-          s->rx_single.store(ms, std::memory_order_relaxed);
-          s->rx_scene.store(sc, std::memory_order_relaxed);
-          s->rx_dropped.store(0, std::memory_order_relaxed);
-          s->rx_on.store(1, std::memory_order_release);
-          snprintf(resp, RESP_CAP, "OK rx-move id=%u module=%u batch=%u single=%u scene=%u\n", id, mv, mb, ms, sc);
-        }
+        int n2 = sscanf(line, "PROXY_RX_RULE %u %u %31s", &id, &idx, t2);
+        if (n2 == 3 && idx < MAX_RX_RULES && !strcmp(t2, "OFF")) {
+          s->rx_rules[idx].on.store(0, std::memory_order_release);
+          snprintf(resp, RESP_CAP, "OK rx-rule id=%u idx=%u OFF\n", id, idx);
+        } else {
+          unsigned long long rv = 0, hv = 0, eqv = 0; unsigned ba = 0, la = 0, ho = 0, hl = 0, act = 0, rf = 0, ef = 0, nf = 0; char hvhex[32] = {0}, state[16] = {0};
+          int got = sscanf(line, "PROXY_RX_RULE %u %u %15s %llu %u %u %u %u %31s %u %u %u %llu %u", &id, &idx, state, &rv, &ba, &la, &ho, &hl, hvhex, &act, &rf, &ef, &eqv, &nf);
+          if (got != 14 || strcmp(state, "ON") || idx >= MAX_RX_RULES || ba >= 8 || la >= 8 || ba == la || ho > 256 || hl < 1 || hl > 8 || act > 1 || (act == 1 && rf == 0) || ef > 0x1fffffffU || nf > 0x1fffffffU || rf > 0x1fffffffU) {
+            snprintf(resp, RESP_CAP, "ERR rx-rule-args got=%d\n", got);
+          } else {
+            char *ep = nullptr; hv = strtoull(hvhex, &ep, 16);
+            if (!ep || *ep) snprintf(resp, RESP_CAP, "ERR rx-rule-header\n");
+            else {
+              bool any = false; for (int i = 0; i < MAX_RX_RULES; ++i) any = any || s->rx_rules[i].on.load(std::memory_order_relaxed);
+              if (!any) s->rx_dropped.store(0, std::memory_order_relaxed);
+              HookSlot::RxRule &r = s->rx_rules[idx];
+              r.ret_val.store(rv, std::memory_order_relaxed); r.buf_arg.store((int)ba, std::memory_order_relaxed); r.len_arg.store((int)la, std::memory_order_relaxed);
+              r.hdr_off.store((int)ho, std::memory_order_relaxed); r.hdr_len.store((int)hl, std::memory_order_relaxed); r.hdr_val.store(hv, std::memory_order_relaxed);
+              r.action.store((int)act, std::memory_order_relaxed); r.rec_field.store(rf, std::memory_order_relaxed); r.eq_field.store(ef, std::memory_order_relaxed);
+              r.eq_value.store(eqv, std::memory_order_relaxed); r.nz_field.store(nf, std::memory_order_relaxed);
+              r.on.store(1, std::memory_order_release);
+              snprintf(resp, RESP_CAP, "OK rx-rule id=%u idx=%u action=%u hdr=%llx\n", id, idx, act, hv);
+            }
+          }
         }
       }
     }
@@ -649,7 +693,8 @@ static void handle_cmd(char *line) {
     if (sscanf(line, "PROXY_RX_STATS %u", &id) == 1 && id >= 1 && id <= MAX_PROXY_SLOTS) {
       HookSlot *s = &g_hooks[id - 1];
       if (s->used.load(std::memory_order_acquire) && s->kind == KIND_PROXY) {
-        snprintf(resp, RESP_CAP, "OK rx-stats id=%u on=%d dropped=%llu calls=%llu scene=%u\n", id, s->rx_on.load(std::memory_order_relaxed) ? 1 : 0, (unsigned long long)s->rx_dropped.load(std::memory_order_relaxed), (unsigned long long)s->calls.load(std::memory_order_relaxed), s->rx_scene.load(std::memory_order_relaxed));
+        int active = 0; for (int i = 0; i < MAX_RX_RULES; ++i) if (s->rx_rules[i].on.load(std::memory_order_relaxed)) active++;
+        snprintf(resp, RESP_CAP, "OK rx-stats id=%u rules=%d dropped=%llu calls=%llu\n", id, active, (unsigned long long)s->rx_dropped.load(std::memory_order_relaxed), (unsigned long long)s->calls.load(std::memory_order_relaxed));
       } else snprintf(resp, RESP_CAP, "ERR not-proxy\n");
     } else snprintf(resp, RESP_CAP, "ERR rx-stats-args\n");
   } else if (sscanf(line, "RESOLVE %159s %159s", a, b) == 2) {
@@ -737,58 +782,34 @@ static void handle_cmd(char *line) {
       else { unsigned long long v = gghook_selftest_proxy_fn(40, 2); unsigned long long calls = s->calls.load(); shadowhook_unhook(s->stub); release_slot(s); snprintf(resp, RESP_CAP, "OK result=%llu calls=%llu\n", v, calls); }
     }
   } else if (!strcmp(line, "IL2CPP_STATUS")) {
-    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api build=%s handle=%p hot=%s domain=%p get=%p asm=%p image_name=%p class=%p method=%p thr_cur=%p thr_att=%p rinvoke=%p unbox=%p\n", g_i2.build_id.c_str(), g_i2.handle, g_i2.hot_image.c_str(), g_i2.domain, g_i2.domain_get, g_i2.domain_get_assemblies, g_i2.assembly_get_image, g_i2.image_get_name, g_i2.class_from_name, g_i2.class_get_method_from_name, g_i2.thread_current, g_i2.thread_attach, g_i2.runtime_invoke, g_i2.object_unbox);
+    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api build=%s handle=%p domain=%p get=%p asm=%p image_name=%p class=%p method=%p thr_cur=%p thr_att=%p rinvoke=%p unbox=%p\n", g_i2.build_id.c_str(), g_i2.handle, g_i2.domain, g_i2.domain_get, g_i2.domain_get_assemblies, g_i2.assembly_get_image, g_i2.image_get_name, g_i2.class_from_name, g_i2.class_get_method_from_name, g_i2.thread_current, g_i2.thread_attach, g_i2.runtime_invoke, g_i2.object_unbox);
     else {
-      void* ke = i2_find_class("NewEscapeKillAbility");
-      void* kb = i2_find_class("BaseNewAbility");
-      const void* mr = (kb && g_i2.class_get_method_from_name) ? g_i2.class_get_method_from_name(kb, "ReqUseAbility", 0) : nullptr;
-      const void* mg = (kb && g_i2.class_get_method_from_name) ? g_i2.class_get_method_from_name(kb, "get_AbilityType", 0) : nullptr;
-      snprintf(resp, RESP_CAP, "OK il2cpp=1 build=%s hot=%s images=%zu runtime_invoke=%p escClass=%p baseClass=%p reqMethod=%p getter=%p\n",
-               g_i2.build_id.c_str(), g_i2.hot_image.c_str(), g_i2.images.size(), g_i2.runtime_invoke, ke, kb, mr, mg);
+      int match = (!g_i2_cfg_build.empty() && g_i2_cfg_build == g_i2.build_id) ? 1 : 0;
+      snprintf(resp, RESP_CAP, "OK il2cpp=1 build=%s images=%zu runtime_invoke=%p configured=%zu build_match=%d\n",
+               g_i2.build_id.c_str(), g_i2.images.size(), g_i2.runtime_invoke, g_i2_cfg.size(), match);
     }
-  } else if (sscanf(line, "IL2CPP_TEST %159s", a) == 1) {
-    uint64_t obj = strtoull(a, nullptr, 16);
-    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api\n");
+  } else if (strncmp(line, "IL2CPP_RVA ", 11) == 0) {
+    char build[128] = {0}; int used = 0;
+    if (sscanf(line, "IL2CPP_RVA %127s%n", build, &used) != 1 || !build[0]) snprintf(resp, RESP_CAP, "ERR il2cpp-rva-args\n");
     else {
-      void* ke = i2_find_class("NewEscapeKillAbility");
-      void* kb = i2_find_class("BaseNewAbility");
-      const void* mg = kb ? g_i2.class_get_method_from_name(kb, "get_AbilityType", 0) : nullptr;
-      if (!mg && ke) mg = g_i2.class_get_method_from_name(ke, "get_AbilityType", 0);
-      uint64_t klass = 0;
-      if (obj > 0x10000) memcpy(&klass, (void*)(uintptr_t)obj, 8);
-      if (!ke || !mg) snprintf(resp, RESP_CAP, "ERR method esc=%p base=%p getter=%p\n", ke, kb, mg);
-      else if (klass != (uint64_t)(uintptr_t)ke) snprintf(resp, RESP_CAP, "ERR class obj=%llx want=%p got=%llx\n", (unsigned long long)obj, ke, (unsigned long long)klass);
+      i2_find_unity();
+      if (g_i2.build_id.empty()) snprintf(resp, RESP_CAP, "ERR unity-build-id-unavailable\n");
+      else if (g_i2.build_id != build) snprintf(resp, RESP_CAP, "ERR il2cpp-build-mismatch got=%s want=%s\n", g_i2.build_id.c_str(), build);
       else {
-        void* exc = nullptr;
-        void* ret = g_i2.runtime_invoke(mg, (void*)(uintptr_t)obj, nullptr, &exc);
-        int val = 0;
-        if (ret && g_i2.object_unbox) { void* up = g_i2.object_unbox(ret); if (up) memcpy(&val, up, 4); }
-        snprintf(resp, RESP_CAP, "OK invoked obj=%llx ret=%p exc=%p value=%d\n", (unsigned long long)obj, ret, exc, val);
-      }
-    }
-  } else if (sscanf(line, "FISH_CALL %159s %159s %u", a, b, &uid) == 3) {
-    uint64_t obj = strtoull(a, nullptr, 16), target = strtoull(b, nullptr, 16);
-    unsigned off = uid;
-    if (!i2_ensure()) snprintf(resp, RESP_CAP, "ERR il2cpp-api\n");
-    else {
-      void* ke = i2_find_class("NewEscapeKillAbility");
-      void* kb = i2_find_class("BaseNewAbility");
-      const void* mr = kb ? g_i2.class_get_method_from_name(kb, "ReqUseAbility", 0) : nullptr;
-      if (!mr && ke) mr = g_i2.class_get_method_from_name(ke, "ReqUseAbility", 0);
-      uint64_t klass = 0;
-      if (obj > 0x10000) memcpy(&klass, (void*)(uintptr_t)obj, 8);
-      if (!ke || !mr) snprintf(resp, RESP_CAP, "ERR method esc=%p base=%p req=%p\n", ke, kb, mr);
-      else if (klass != (uint64_t)(uintptr_t)ke) snprintf(resp, RESP_CAP, "ERR class obj=%llx want=%p got=%llx\n", (unsigned long long)obj, ke, (unsigned long long)klass);
-      else if (off < 0x20 || off > 0x1000 || target == 0) snprintf(resp, RESP_CAP, "ERR args off=%u target=%llx\n", off, (unsigned long long)target);
-      else {
-        uint64_t old = 0, val = target;
-        memcpy(&old, (void*)(uintptr_t)(obj + off), 8);
-        memcpy((void*)(uintptr_t)(obj + off), &val, 8);
-        void* exc = nullptr;
-        void* ret = g_i2.runtime_invoke(mr, (void*)(uintptr_t)obj, nullptr, &exc);
-        memcpy((void*)(uintptr_t)(obj + off), &old, 8);
-        if (exc) snprintf(resp, RESP_CAP, "ERR exception exc=%p obj=%llx target=%llx old=%llx\n", exc, (unsigned long long)obj, (unsigned long long)target, (unsigned long long)old);
-        else snprintf(resp, RESP_CAP, "OK invoked obj=%llx target=%llx old=%llx ret=%p\n", (unsigned long long)obj, (unsigned long long)target, (unsigned long long)old, ret);
+        std::vector<I2CfgSlot> cfg; const char* p = line + used; int pairs = 0, bad = 0;
+        for (;;) {
+          while (*p == ' ' || *p == '\t') ++p; if (!*p) break;
+          char nm[128] = {0}, rv[40] = {0}; int k = 0;
+          if (sscanf(p, "%127s %39s%n", nm, rv, &k) != 2) { bad = 1; break; }
+          char* ep = nullptr; unsigned long long val = strtoull(rv, &ep, 16);
+          if (!ep || *ep || val < 0x1000ULL || val > 0x40000000ULL || cfg.size() >= 128) { bad = 1; break; }
+          cfg.push_back({std::string(nm), (uintptr_t)val}); p += k; pairs++;
+        }
+        if (bad || pairs == 0) snprintf(resp, RESP_CAP, "ERR il2cpp-rva-args\n");
+        else {
+          g_i2_cfg_build = build; g_i2_cfg = cfg; g_i2.ready = false;
+          snprintf(resp, RESP_CAP, "OK il2cpp-rva build=%s count=%d\n", build, pairs);
+        }
       }
     }
   } else if (strncmp(line, "IL2CPP_CALL ", 12) == 0) {
@@ -854,8 +875,7 @@ static void handle_cmd(char *line) {
     }
   } else if (strncmp(line, "ZSTD_DECOMP ", 12) == 0) {
     /* Generic zstd frame decompression helper: ZSTD_DECOMP <lib> <hex>.
-     * Uses the target process's own ZSTD_decompress (for example libjelib.so
-     * for compressed game UDP packets). No game-specific logic here. */
+     * The caller supplies the already-loaded library name; no implicit fallback. */
     char lib[96] = {0};
     const char* p = line + 12; while (*p == ' ') ++p;
     const char* sp = strchr(p, ' ');
@@ -884,7 +904,6 @@ static void handle_cmd(char *line) {
         if (cached_h && strcmp(cached_lib, lib) == 0) h = cached_h;
         else {
           h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
-          if (!h) h = dlopen("libjelib.so", RTLD_NOW | RTLD_GLOBAL);
           if (h) { snprintf(cached_lib, sizeof(cached_lib), "%s", lib); cached_h = h; }
         }
         if (!h) snprintf(resp, RESP_CAP, "ERR zstd-dlopen %s\n", dlerror() ? dlerror() : "null");
