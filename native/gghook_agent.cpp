@@ -256,7 +256,7 @@ static int rx_post_filter(HookSlot *s, unsigned long long ret, const unsigned lo
     unsigned *plen = (unsigned *)(uintptr_t)args[la];
     if (!buf || !plen) continue;
     unsigned len = *plen;
-    if (len < 4 || len > 262144) continue;
+    if (len == 0 || len > 262144) continue;
     size_t nl = len;
     int rc = pb_apply_rule(buf, (size_t)len, r.hdr_val.load(std::memory_order_relaxed),
                            r.hdr_off.load(std::memory_order_relaxed), r.hdr_len.load(std::memory_order_relaxed),
@@ -265,7 +265,7 @@ static int rx_post_filter(HookSlot *s, unsigned long long ret, const unsigned lo
                            r.nz_field.load(std::memory_order_relaxed), &nl);
     if (rc < 0) continue; /* header or packet did not match this rule */
     if (rc == 2) { s->rx_dropped.fetch_add(1, std::memory_order_relaxed); return 1; }
-    if (rc == 1 && nl >= 4 && nl <= len) { s->rx_dropped.fetch_add(1, std::memory_order_relaxed); *plen = (unsigned)nl; }
+    if (rc == 1 && nl > 0 && nl <= len) { s->rx_dropped.fetch_add(1, std::memory_order_relaxed); *plen = (unsigned)nl; }
     return 0;
   }
   return 0;
