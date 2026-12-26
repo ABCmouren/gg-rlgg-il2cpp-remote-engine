@@ -1,9 +1,9 @@
 --[[
-  GG / RLGG 真机 Hook 自测（generic-9）· 独立 Lua，无外部脚本/模块依赖
+  GG / RLGG 真机 Hook 自测（generic-10）· 独立 Lua，无外部脚本/模块依赖
   ============================================================
   用法：目标游戏先运行，在 GG/RLGG 中直接执行本文件。默认目标 com.je.skgame。
         修改目标包名改 CONFIG.TARGET；无需进入对局，在大厅或匹配界面即可。
-  环境：本项目 GG v111+ / RLGG v86+ / 云更 lazy6（generic-9 ARM64 Hook agent）。
+  环境：本项目 GG v112+ / RLGG v87+ / 云更 rxtrim（generic-10 ARM64 Hook agent）。
         没有 agent 时脚本会自动启动后台注入；首次真机注入可能需数秒。
 
   核心判定（只有这些失败才显示 HOOK CORE: FAIL）：
@@ -547,12 +547,12 @@ end
 
 -- ===================== 6. 主流程 =====================
 local function run_all()
-  say("GG/RLGG 真机 Hook 自测  generic-9  " .. os.date("%Y-%m-%d %H:%M:%S"))
+  say("GG/RLGG 真机 Hook 自测  generic-10  " .. os.date("%Y-%m-%d %H:%M:%S"))
   info("host=" .. (IS_RLGG and "RLGG/LuaJava" or "GG") .. " pkg=" .. (SELF_PKG ~= "" and SELF_PKG or "?") .. " target=" .. TARGET)
 
   if not check(wait_host_bridge(), "宿主原生 RPC 桥就绪",
       RL_APP and ("app=" .. tostring(RL_CLASS_NAME) .. " method=" .. tostring(RL_METHOD)) or (HOST_RPC and "__ggx_native_rpc" or "未发现 JNI 桥")) then
-    info("确认已安装本项目最新 bridge APK（GG v111 / RLGG v86 / 云更 lazy6），并重启宿主后再执行脚本。")
+    info("确认已安装本项目最新 bridge APK（GG v112 / RLGG v87 / 云更 rxtrim），并重启宿主后再执行脚本。")
     return
   end
 
@@ -563,7 +563,7 @@ local function run_all()
   end
   p = wait_armed(p, 5000) or p
   check(p.pid > 0, "PONG 带目标进程 PID", "pid=" .. tostring(p.pid))
-  check(p.version == "generic-9", "agent 版本 generic-9", "version=" .. tostring(p.version) .. "（旧包请换 v111/v86/云更 lazy6）")
+  check(p.version == "generic-10", "agent 版本 generic-10", "version=" .. tostring(p.version) .. "（旧包请换 v112/v87/云更 rxtrim）")
   check(p.arming == "shadowhook-upstream-2.0.1", "ShadowHook 2.0.1 已 armed",
     "arming=" .. tostring(p.arming) .. " hooks=" .. tostring(p.hooks) .. " calls=" .. tostring(p.calls) .. " events=" .. tostring(p.events))
   if fail > 0 then return end

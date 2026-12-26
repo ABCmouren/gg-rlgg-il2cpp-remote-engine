@@ -178,10 +178,10 @@ static int pb_msgmove_info(const unsigned char *b, size_t len, uint32_t *scene, 
   }
   return got_scene;
 }
-/* Rewrite a MsgGCBatchMove packet in place, removing ALL self entries
- * (both ordinary echoes and IsTeleport corrections). Lua keeps lastNetPos in
- * sync locally while blocking, so dropping normal echoes no longer slows the
- * player. Other players' moves are preserved. */
+/* Rewrite a MsgGCBatchMove packet in place, removing only self entries marked
+ * IsTeleport (server pull-back corrections). Ordinary self echoes are kept so
+ * weak-network reconciliation does not amplify corrections; other players are
+ * always preserved. */
 static int pb_strip_self_batch(unsigned char *buf, size_t total, uint32_t self_scene) {
   if (total < 4 || total > 262144) return -1;
   size_t r = 4, w = 4;
@@ -195,7 +195,7 @@ static int pb_strip_self_batch(unsigned char *buf, size_t total, uint32_t self_s
       size_t data_start = r; r += (size_t)flen;
       if (field == 1) {
         uint32_t sc = 0; int tele = 0;
-        if (pb_msgmove_info(buf + data_start, (size_t)flen, &sc, &tele) && sc == self_scene) continue;
+        if (pb_msgmove_info(buf + data_start, (size_t)flen, &sc, &tele) && sc == self_scene && tele) continue;
       }
     } else {
       if (!pb_skip_value(buf, total, &r, (int)wire)) return -1;
@@ -220,7 +220,7 @@ static int rx_post_filter(HookSlot *s, unsigned long long ret, const unsigned lo
   uint32_t self_scene = (uint32_t)s->rx_scene.load(std::memory_order_relaxed);
   if (cmd == s->rx_single.load(std::memory_order_relaxed)) {
     uint32_t sc = 0; int tele = 0;
-    if (pb_msgmove_info(buf + 4, len - 4, &sc, &tele) && sc == self_scene) {
+    if (pb_msgmove_info(buf + 4, len - 4, &sc, &tele) && sc == self_scene && tele) {
       s->rx_dropped.fetch_add(1, std::memory_order_relaxed);
       return 1; /* consume next datagram instead of returning this one */
     }
@@ -574,7 +574,7 @@ static void handle_cmd(char *line) {
     if (shst == 1) snprintf(arming, sizeof(arming), "shadowhook-upstream-2.0.1");
     else if (shst == 2) snprintf(arming, sizeof(arming), "shadowhook-init-failed-%d", g_sh_errno.load(std::memory_order_acquire));
     else snprintf(arming, sizeof(arming), "initializing");
-    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-9 hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
+    snprintf(resp, RESP_CAP, "PONG pid=%d version=generic-10 hooks=%d events=%llu calls=%llu arming=%s\n", getpid(), used,
              (unsigned long long)g_event_seq.load(), (unsigned long long)g_hook_calls.load(), arming);
   } else if (sscanf(line, "INTERCEPT_SYM %159s %159s %159s", a, b, c) == 3) {
     install_intercept(nullptr, c, 1, a, b, resp, RESP_CAP);
