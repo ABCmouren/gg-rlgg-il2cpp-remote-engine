@@ -422,12 +422,8 @@ static jclass find_host_application_class(JNIEnv* env, const char* pkg) {
     return c2;
 }
 
-static void register_host_natives(JNIEnv* env, const char* pkg) {
-    jclass app = find_host_application_class(env, pkg);
-    if (!app) {
-        __android_log_print(ANDROID_LOG_WARN, TAG, "JNI register: host Application class not found for pkg=%s", pkg ? pkg : "");
-        return;
-    }
+static int register_on_application_class(JNIEnv* env, jclass app, const char* label) {
+    if (!app) return 0;
     const char* sig = "(ILjava/lang/String;)Ljava/lang/String;";
     JNINativeMethod nms[2];
     int cnt = 0;
@@ -441,11 +437,41 @@ static void register_host_natives(JNIEnv* env, const char* pkg) {
         int rc = (*env)->RegisterNatives(env, app, nms, cnt);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         __android_log_print(rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, TAG,
-                            "JNI register pkg=%s methods=%d rc=%d", pkg ? pkg : "", cnt, rc);
-    } else {
-        __android_log_print(ANDROID_LOG_WARN, TAG, "JNI register pkg=%s: no nativeAgentCommand/nativeModule in host Application", pkg ? pkg : "");
+                            "JNI register class=%s methods=%d rc=%d", label ? label : "?", cnt, rc);
+        return rc == 0 ? cnt : 0;
     }
-    (*env)->DeleteLocalRef(env, app);
+    return 0;
+}
+
+static void register_host_natives(JNIEnv* env, const char* pkg) {
+    /* Virtual app frameworks load the target APK through a child ClassLoader.  In
+     * that case /proc/self/cmdline or ActivityThread.getApplication() may name the
+     * container rather than the plugin.  Register on every known host class that
+     * FindClass can resolve in this library's ClassLoader, not just cmdline's app. */
+    static const char* known[] = {
+        "com/ABCfuzhu/Application",
+        "com/tprmc/l/Application",
+        "com/eec6e1e69aeee6f6/Application",
+        NULL
+    };
+    jclass seen[8]; int ns = 0; int total = 0;
+    for (int i = 0; known[i] && ns < 8; ++i) {
+        jclass c = (*env)->FindClass(env, known[i]);
+        if (!c) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); continue; }
+        int dup = 0; for (int j = 0; j < ns; ++j) if ((*env)->IsSameObject(env, c, seen[j])) { dup = 1; break; }
+        if (!dup) { seen[ns++] = c; total += register_on_application_class(env, c, known[i]); }
+        else (*env)->DeleteLocalRef(env, c);
+    }
+    jclass app = find_host_application_class(env, pkg);
+    if (app) {
+        int dup = 0; for (int j = 0; j < ns; ++j) if ((*env)->IsSameObject(env, app, seen[j])) { dup = 1; break; }
+        if (!dup) { seen[ns++] = app; total += register_on_application_class(env, app, pkg ? pkg : "discovered"); }
+        else { (*env)->DeleteLocalRef(env, app); app = NULL; }
+    }
+    if (total == 0) {
+        __android_log_print(ANDROID_LOG_WARN, TAG, "JNI register pkg=%s: no resolvable host Application class", pkg ? pkg : "");
+    }
+    for (int j = 0; j < ns; ++j) (*env)->DeleteLocalRef(env, seen[j]);
 }
 
 static const char* find_su(void) {
